@@ -2,7 +2,7 @@
 
 **为经济学和社会科学研究者追踪新论文，找回与当前问题有关的旧文。**
 
-[打开在线应用](https://literature-radar.streamlit.app/) · [在本机使用](docs/local.md) · [v1.1.0 发布说明](docs/releases.md) · [设计与验收](docs/design.md)
+**[在线体验 / Live Demo](https://literature-radar.streamlit.app/)** · **[项目开发报告（PDF）](docs/Literature%20Radar-Portfolio.pdf)** · [工作原理与真实验收](docs/design.md) · [本地运行](docs/local.md) · [部署与维护](docs/maintain.md)
 
 例如，你在研究「大学招生中的信息不对称」。选好期刊、写下问题，以后打开「今日雷达」，可以先读上次离开后新收的论文，看看哪些旧文刚补到摘要，再从收藏中找回相关研究。
 
