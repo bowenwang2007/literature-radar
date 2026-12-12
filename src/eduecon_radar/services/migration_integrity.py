@@ -219,8 +219,12 @@ def create_personal_database(database: Path) -> None:
     with tempfile.TemporaryDirectory(dir=database.parent, prefix=".radar-init-") as work:
         ready = Path(work) / "ready.sqlite"
         migrate_database(ready, "production", dry_run=False)
-        # Same-volume link is atomic on NTFS and POSIX, including concurrent first opens.
-        os.link(ready, database)
+        # Windows rename fails on an existing target, even on volumes without
+        # hard links. POSIX rename would replace the winner of a concurrent open.
+        if os.name == "nt":
+            os.rename(ready, database)
+        else:
+            os.link(ready, database)
 
 
 def migrate_database(

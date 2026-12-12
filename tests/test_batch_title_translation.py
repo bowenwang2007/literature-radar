@@ -168,7 +168,7 @@ def test_batch_partial_item_failure_isolates_and_keeps_others(tmp_path) -> None:
     assert failed["error_category"] == "translation_failed"
 
 
-def test_batch_call_failure_splits_into_smaller_batches(tmp_path) -> None:
+def test_invalid_batch_response_splits_into_smaller_batches(tmp_path) -> None:
     database = _database(tmp_path)
     ids = _ids(database)[:2]
 
@@ -176,14 +176,56 @@ def test_batch_call_failure_splits_into_smaller_batches(tmp_path) -> None:
         def request_json(self, **kwargs):
             if self.calls == 0:
                 self.calls += 1
-                raise DeepSeekError("fixture provider failure")
+                raise DeepSeekError("invalid response", raw_response="{")
             return super().request_json(**kwargs)
 
     client = FailOnceClient()
     result = _service(database, client).run(ids)
     assert client.calls == 3  # 1 failed batch of 2, then 2 single-item batches
+    assert result.ai_calls == client.calls
     assert result.translated == 2
     assert result.failed == 0
+
+
+def test_batch_transport_failure_does_not_multiply_requests(tmp_path) -> None:
+    database = _database(tmp_path)
+    ids = _ids(database)
+    client = FakeClient(fail_all=True)
+    result = _service(database, client).run(ids)
+    assert client.calls == result.ai_calls == 1
+    assert result.failed == len(ids)
+
+
+def test_batch_missing_ids_are_retained_across_retry_groups(tmp_path) -> None:
+    database = _database(tmp_path)
+    ids = _ids(database)
+    result = _service(database, FakeClient(omit_ids=set(ids))).run(ids)
+    assert result.failed == len(ids)
+    assert all(_row(database, pid)["title_translation_status"] == "failed" for pid in ids)
+
+
+def test_failed_cached_titles_retry_and_preserve_inflight_manual_edit(tmp_path) -> None:
+    database = _database(tmp_path)
+    ids = _ids(database)[:2]
+    _service(database, FakeClient()).run(ids)
+    with database.connect() as conn:
+        conn.execute("UPDATE paper_translations SET title_translation_status='failed'")
+
+    class EditingClient(FakeClient):
+        def request_json(self, **kwargs):
+            with database.connect() as conn:
+                conn.execute(
+                    """UPDATE paper_translations SET chinese_title='人工修改',
+                    title_translation_source='human_edited',title_translation_status='human_edited'
+                    WHERE paper_id=?""", (ids[0],),
+                )
+            return super().request_json(**kwargs)
+
+    client = EditingClient()
+    _service(database, client).run(ids)
+    assert client.calls == 1
+    assert _row(database, ids[0])["chinese_title"] == "人工修改"
+    assert _row(database, ids[1])["title_translation_status"] == "ai_generated"
 
 
 def test_batch_missing_paper_id_retries_smaller_and_marks_failure(tmp_path) -> None:

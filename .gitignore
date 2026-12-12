@@ -23,12 +23,15 @@
 # Narrow mixed-use directories to the maintained files.
 /docs/*
 !/docs/design.md
+!/docs/releases.md
 !/docs/local.md
 !/docs/maintain.md
 !/docs/workspace.jpg
+!/docs/radar.jpg
 /scripts/*
 !/scripts/check_packaging.py
 !/scripts/check_import_boundary.py
+!/scripts/repair_doi_conflicts.py
 /.streamlit/*
 !/.streamlit/config.toml
 /.github/*

@@ -241,6 +241,7 @@ class _FakeTranslation:
 class _TranslationStats:
     def __init__(self, failed: int, failure_reasons: list[str] | None = None):
         self.failed = failed
+        self.abstracts_translated = int(not failed)
         self.ai_calls = 1
         self.input_tokens = 10
         self.output_tokens = 10
@@ -419,7 +420,7 @@ def test_en_without_cn_completes_and_screens(tmp_path: Path) -> None:
     )
 
 
-def test_retranslate_triggers_automatic_rescreen(tmp_path: Path) -> None:
+def test_retranslate_preserves_screening_and_only_counts_translation(tmp_path: Path) -> None:
     database = _database(tmp_path)
     run_id, paper_id = _sync(database, _paper(abstract="English abstract."))
     services = _services(database)
@@ -428,9 +429,8 @@ def test_retranslate_triggers_automatic_rescreen(tmp_path: Path) -> None:
     assert screening is not None
     before = len(screening.calls)
     result = retranslate_abstract(database, run_id, paper_id, services)
-    assert result["ai_calls"] >= 1
-    assert len(screening.calls) == before + 1
-    assert screening.calls[-1][1] is True  # forced re-screen
+    assert result == {"ai_calls": 1, "translated": True}
+    assert len(screening.calls) == before
     with database.connect() as connection:
         status = connection.execute(
             "SELECT status FROM paper_processing_status "
@@ -869,7 +869,8 @@ def test_library_reprocess_button_completes_paper_on_click(
 ) -> None:
     from streamlit.testing.v1 import AppTest
 
-    from eduecon_radar.services import pipeline_builder
+    from eduecon_radar.config import Settings
+    from eduecon_radar.services import search_queue
     from eduecon_radar.services.deepseek import DeepSeekClient
     from eduecon_radar.services.retrieval_verification import OpenAlexVerificationSource
 
@@ -889,10 +890,11 @@ def test_library_reprocess_button_completes_paper_on_click(
     monkeypatch.setattr(DeepSeekClient, "request_json", forbidden)
     monkeypatch.setattr(httpx.Client, "send", forbidden)
     monkeypatch.setattr(
-        pipeline_builder,
+        search_queue,
         "build_local_pipeline_services",
         lambda _database, _settings, *, profile: _services(database),
     )
+    monkeypatch.setattr(search_queue.SearchQueue, 'start', lambda *_: None)
     app = AppTest.from_file(
         str(ROOT / "src/eduecon_radar/ui/app.py"), default_timeout=90
     ).run()
@@ -907,6 +909,12 @@ def test_library_reprocess_button_completes_paper_on_click(
     )
     button.click().run()
     assert not app.exception
+    queue = search_queue.SearchQueue(database)
+    assert queue.active("education_economics")
+    assert not sync_run_papers(database, run_id)[0]["chinese_abstract"]
+    queue.work(Settings.load(ROOT))
+    app.run()
+    assert not app.exception and not queue.active("education_economics")
     with database.connect() as connection:
         translation = connection.execute(
             "SELECT chinese_abstract FROM paper_translations WHERE paper_id=?",
@@ -961,7 +969,7 @@ def test_unknown_and_metadata_basis_are_not_full_screening() -> None:
 
     for basis in (None, "deterministic_metadata_rule"):
         state = ScreeningState(True, "irrelevant", basis, None)
-        assert screening_state_label(state) != "完整判断"
+        assert screening_state_label(state) != "题名与摘要初筛"
 
 
 def test_removed_paper_does_not_break_historical_run(tmp_path: Path) -> None:

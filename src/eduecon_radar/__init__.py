@@ -5,4 +5,4 @@ identifier so existing databases, configuration and scripts stay valid; the
 product name lives in :mod:`eduecon_radar.product`.
 """
 
-__version__ = "0.5.0"
+__version__ = "1.1.0"

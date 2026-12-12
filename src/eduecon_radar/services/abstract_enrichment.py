@@ -19,6 +19,7 @@ from urllib.parse import quote
 
 import httpx
 
+from eduecon_radar import __version__
 from eduecon_radar.db import Database, utcnow
 from eduecon_radar.services.abstract_normalization import (
     PARSER_VERSION,
@@ -27,7 +28,7 @@ from eduecon_radar.services.abstract_normalization import (
     validate_abstract_quality,
 )
 from eduecon_radar.services.abstract_source_config import AbstractSourceConfig
-from eduecon_radar.services.doi import canonicalize_doi
+from eduecon_radar.services.doi import canonicalize_doi, source_doi_conflict
 from eduecon_radar.services.metadata_provenance import (
     abstract_quality_flags,
     load_source_priorities,
@@ -126,7 +127,7 @@ class AbstractFetchContext:
     timeout: float = 20.0
     attempt_number: int = 1
     request_id: str = ""
-    user_agent: str = "LiteratureRadar/1.0"
+    user_agent: str = f"LiteratureRadar/{__version__}"
     allow_title_fallback: bool = True
     cache_policy: str = "default"
     shared_metadata: dict[str, object] = field(default_factory=dict)
@@ -886,6 +887,51 @@ class _QueryCacheEntry:
 
 
 class AbstractEnrichmentService:
+    @classmethod
+    def for_watch(cls, database: Database, settings) -> AbstractEnrichmentService:
+        """A small public DOI lookup. Never inherit credentials or invoke title searches."""
+        from eduecon_radar.resources import runtime_path
+        from eduecon_radar.services.abstract_source_config import load_abstract_sources
+
+        bundle = load_abstract_sources(
+            runtime_path(settings.project_root, "config/abstract_sources.yaml")
+        )
+        available = {c.name: c for c in bundle.sources if c.enabled and not c.requires_api_key}
+        clients = []
+        configs = {}
+        # Try a complementary source first. Crossref has already supplied the citation.
+        adapters = (OpenAlexEnrichmentAdapter, CrossrefEnrichmentAdapter)
+        for priority, adapter in enumerate(adapters, 1):
+            config = available.get(adapter.source_name)
+            if not config:
+                continue
+            config = replace(
+                config, priority=priority, max_retries=0,
+                timeout_seconds=min(5, config.timeout_seconds),
+                allow_title_fallback=False,
+            )
+            configs[config.name] = config
+            clients.append(adapter(client=ResilientHttpClient(
+                timeout=config.timeout_seconds, max_retries=0,
+                rate_limit_per_second=min(1, config.rate_limit_per_second),
+            )))
+        service = cls(
+            database, adapters=clients, source_configs=configs, max_total_queries_per_paper=2,
+            policy_version=f"{bundle.version}-watch-doi",
+        )
+        # A restart or a different profile must not reset the provider's Retry-After.
+        with database.connect() as conn:
+            for name, until in conn.execute(
+                "SELECT provider,MAX(next_retry_at) FROM provider_call_log "
+                "WHERE status='rate_limited' AND next_retry_at>? GROUP BY provider",
+                (utcnow(),),
+            ):
+                when = parse_datetime(until)
+                if when:
+                    service._provider_cooldowns[name] = when
+                    service._provider_retry_at[name] = when
+        return service
+
     def __init__(
         self,
         database: Database,
@@ -926,6 +972,7 @@ class AbstractEnrichmentService:
         self.max_total_queries_per_paper = int(max_total_queries_per_paper)
         self._query_cache: dict[str, _QueryCacheEntry] = {}
         self._provider_cooldowns: dict[str, datetime] = {}
+        self._provider_retry_at: dict[str, datetime] = {}
         self.run_key = (
             f"personal-{datetime.now(UTC).strftime('%Y%m%dT%H%M%S%fZ')}-"
             f"{int(random.random() * 10_000_000)}"
@@ -934,6 +981,14 @@ class AbstractEnrichmentService:
 
     def _now(self) -> datetime:
         return parse_datetime(self.clock()) or datetime.now(UTC)
+
+    def close(self) -> None:
+        """Release pooled connections when the queue finishes a provider pass."""
+        for adapter in self._adapters:
+            for attr in ("http", "crossref_http"):
+                client = getattr(adapter, attr, None)
+                if isinstance(client, ResilientHttpClient):
+                    client.close()
 
     def enrich_papers(
         self,
@@ -961,7 +1016,14 @@ class AbstractEnrichmentService:
                 row = connection.execute(
                     "SELECT abstract,source_metadata_json FROM papers WHERE id=?", (paper_id,)
                 ).fetchone()
+            if not row:
+                stats.failed += 1
+                continue
             meta = json.loads(row["source_metadata_json"] or "{}")
+            if source_doi_conflict(paper.doi, meta):
+                stats.failed += 1
+                self._count_result(stats, "source_doi_conflict")
+                continue
             if row["abstract"]:
                 stats.skipped_have_abstract += 1
                 provenance = meta.get("abstract_provenance")
@@ -1014,13 +1076,7 @@ class AbstractEnrichmentService:
                     "doi_status": "valid" if normalize_doi(paper.doi) else "missing_doi",
                     "disabled_sources": disabled_sources,
                 }
-                if isinstance(prior_audit, dict):
-                    history = meta.get("abstract_enrichment_history")
-                    history = list(history) if isinstance(history, list) else []
-                    history.append(prior_audit)
-                    meta["abstract_enrichment_history"] = history[-20:]
-                meta["abstract_enrichment"] = audit
-                self._save_metadata(paper_id, meta)
+                self._save_result(paper, audit, None)
                 stats.skipped_not_abstractable += 1
                 self._count_result(stats, "not_applicable")
                 continue
@@ -1095,6 +1151,7 @@ class AbstractEnrichmentService:
             )
             audit = {
                 "status": "completed" if accepted else "failed",
+                "run_key": self.run_key,
                 "last_attempt_at": self._now().isoformat(),
                 "workflow_batch_id": workflow_batch_id,
                 "successful_source": accepted.source if accepted else None,
@@ -1142,18 +1199,13 @@ class AbstractEnrichmentService:
                 ),
                 "disabled_sources": disabled_sources,
             }
-            if isinstance(prior_audit, dict):
-                history = meta.get("abstract_enrichment_history")
-                history = list(history) if isinstance(history, list) else []
-                history.append(prior_audit)
-                meta["abstract_enrichment_history"] = history[-20:]
-            meta["abstract_enrichment"] = audit
-            if accepted:
-                self._save_abstract(paper_id, accepted, meta)
+            if not self._save_result(paper, audit, accepted):
+                stats.skipped_have_abstract += 1
+                self._count_result(stats, "skipped_concurrent_update")
+            elif accepted:
                 stats.enriched += 1
                 stats.by_source[accepted.source] = stats.by_source.get(accepted.source, 0) + 1
             else:
-                self._save_metadata(paper_id, meta)
                 stats.failed += 1
                 stats.papers_without_abstract += 1
         return stats
@@ -1276,7 +1328,9 @@ class AbstractEnrichmentService:
                 ),
                 retryable=True,
                 fused_skip=True,
-                next_retry_at=cooldown_until.isoformat(),
+                # This pass skips the source, but a fresh queue pass can retry
+                # after the provider's actual Retry-After deadline.
+                next_retry_at=self._provider_retry_at[adapter.source_name].isoformat(),
                 provider_cooldown_until=cooldown_until.isoformat(),
                 rejected_candidates=[],
             )
@@ -1477,6 +1531,7 @@ class AbstractEnrichmentService:
                         attempted_at + timedelta(days=1),
                     )
                     self._provider_cooldowns[adapter.source_name] = cooldown_end
+                    self._provider_retry_at[adapter.source_name] = next_retry
                     attempt["provider_cooldown_until"] = cooldown_end.isoformat()
             return self._cache_attempt(attempted_at, attempt, None)
         except Exception as exc:
@@ -1693,30 +1748,45 @@ class AbstractEnrichmentService:
             metadata,
         )
 
-    def _save_metadata(self, paper_id: int, metadata: dict) -> None:
+    def _save_result(
+        self, paper: EnrichmentPaperInput, audit: dict, candidate: AbstractCandidate | None
+    ) -> bool:
+        # A human edit or a newer import can arrive while the providers are in flight.
+        # Merge only our fields into the latest record under a short writer lock.
+        paper_id = paper.paper_id
         with self.database.connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            row = connection.execute(
+                "SELECT doi,title,abstract,source_metadata_json FROM papers WHERE id=?",
+                (paper_id,),
+            ).fetchone()
+            if not row or row["abstract"] or row["title"] != paper.title:
+                return False
+            metadata = json.loads(row["source_metadata_json"] or "{}")
+            doi = row["doi"] or metadata.get("DOI") or metadata.get("doi")
+            if normalize_doi(doi) != normalize_doi(paper.doi):
+                return False
+            previous = metadata.get("abstract_enrichment")
+            if isinstance(previous, dict):
+                history = metadata.get("abstract_enrichment_history")
+                history = list(history) if isinstance(history, list) else []
+                metadata["abstract_enrichment_history"] = [*history[-19:], previous]
+            metadata["abstract_enrichment"] = audit
+            if candidate:
+                metadata["abstract_source"] = candidate.source
+                metadata["abstract_provenance"] = {
+                    key: value for key, value in asdict(candidate).items() if key != "text"
+                }
             connection.execute(
-                "UPDATE papers SET source_metadata_json=?,updated_at=? WHERE id=?",
-                (json.dumps(metadata, ensure_ascii=False), datetime.now(UTC).isoformat(), paper_id),
-            )
-
-    def _save_abstract(self, paper_id: int, candidate: AbstractCandidate, metadata: dict) -> None:
-        metadata["abstract_source"] = candidate.source
-        metadata["abstract_provenance"] = {
-            key: value for key, value in asdict(candidate).items() if key != "text"
-        }
-        with self.database.connect() as connection:
-            cursor = connection.execute(
-                "UPDATE papers SET abstract=?,source_metadata_json=?,updated_at=? "
-                "WHERE id=? AND (abstract IS NULL OR abstract='')",
+                "UPDATE papers SET abstract=?,source_metadata_json=?,updated_at=? WHERE id=?",
                 (
-                    candidate.text,
+                    candidate.text if candidate else row["abstract"],
                     json.dumps(metadata, ensure_ascii=False),
                     datetime.now(UTC).isoformat(),
                     paper_id,
                 ),
             )
-            if cursor.rowcount and provenance_schema_ready(connection):
+            if candidate and provenance_schema_ready(connection):
                 _, priorities = load_source_priorities()
                 source = candidate.source.casefold().replace(" ", "_")
                 record_provenance(
@@ -1733,6 +1803,7 @@ class AbstractEnrichmentService:
                     is_current=True,
                     observed_at=candidate.retrieved_at,
                 )
+            return True
 
 
 def _candidate(value, source: str, url: str | None, item: dict) -> AbstractCandidate:

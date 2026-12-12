@@ -233,6 +233,11 @@ def _run(database: Database, profile_id: str, paper_id: int) -> int:
 
 
 def _assess(database: Database, profile_id: str, run_id: int, paper_id: int, decision: str) -> None:
+    # Use the exact evidence a real screening would have received.
+    with database.connect() as conn:
+        title, abstract = conn.execute(
+            "SELECT title,abstract FROM papers WHERE id=?", (paper_id,)
+        ).fetchone()
     pipeline._record_profile_assessment(
         database,
         profiles_ready=True,
@@ -242,8 +247,8 @@ def _assess(database: Database, profile_id: str, run_id: int, paper_id: int, dec
         classification={"decision": decision, "screening_basis": "title_and_abstract"},
         model_name="m",
         prompt_version="v1",
-        title="T",
-        abstract="A",
+        title=title,
+        abstract=abstract,
     )
 
 

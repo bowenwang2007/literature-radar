@@ -10,7 +10,7 @@ from eduecon_radar.schemas import (
     PaperMetadata,
     TitleTranslationResult,
 )
-from eduecon_radar.services.deepseek import DeepSeekResponse
+from eduecon_radar.services.deepseek import DeepSeekError, DeepSeekResponse
 from eduecon_radar.services.migrations import (
     apply_translation_migration,
     translation_schema_ready,
@@ -238,6 +238,46 @@ def test_human_translation_has_priority_and_is_not_overwritten_by_default(tmp_pa
     assert translation["title_translation_source"] == "human_edited"
     assert translation["abstract_translation_source"] == "human_edited"
     assert stats.human_preserved == 1
+
+
+def test_failed_refresh_keeps_good_text_and_failed_old_text_can_retry(tmp_path):
+    class Offline:
+        def request_json(self, **_):
+            raise DeepSeekError("timeout")
+
+    db, (pid,) = _database(tmp_path, abstracts=("Source abstract",))
+    service = TranslationService(db, ROOT / "prompts", FakeTranslationClient(), "valid")
+    failing = TranslationService(db, ROOT / "prompts", Offline(), "offline")
+    service.run(TranslationParameters())
+    before = get_translation(db, pid)
+    assert failing.run(TranslationParameters(missing_only=False)).failed == 1
+    assert get_translation(db, pid) == before
+    with db.connect() as conn:
+        conn.execute(
+            "UPDATE paper_translations SET abstract_translation_status='failed' WHERE paper_id=?",
+            (pid,),
+        )
+    assert preview_translations(db, TranslationParameters()).abstract_pending == 1
+    assert service.run(TranslationParameters()).abstracts_translated == 1
+    assert get_translation(db, pid)["abstract_translation_status"] == "ai_generated"
+
+
+def test_translation_in_flight_cannot_overwrite_manual_edit(tmp_path):
+    db, (pid,) = _database(tmp_path, abstracts=("Original",))
+
+    class EditingClient(FakeTranslationClient):
+        def request_json(self, **kwargs):
+            save_human_translation(
+                db, pid, chinese_title="人工标题", chinese_abstract="人工修订的译文"
+            )
+            return super().request_json(**kwargs)
+
+    service = TranslationService(db, ROOT / "prompts", EditingClient(), "model")
+    result = service.run(TranslationParameters(translate_titles=False))
+    assert result.failed == 1 and result.abstracts_translated == 0
+    saved = get_translation(db, pid)
+    assert saved["chinese_abstract"] == "人工修订的译文"
+    assert saved["abstract_translation_source"] == "human_edited"
 
 
 def test_formal_translation_prefill_never_uses_legacy_or_screening_fields():

@@ -4,9 +4,9 @@ import json
 import sqlite3
 from dataclasses import dataclass
 
-from eduecon_radar.db import Database, utcnow
+from eduecon_radar.db import Database, paper_fingerprint, tombstone_matches, utcnow
 from eduecon_radar.schemas import PaperMetadata
-from eduecon_radar.services.deduplication import fingerprint_paper, normalize_doi
+from eduecon_radar.services.deduplication import normalize_doi
 from eduecon_radar.services.migrations import require_product_safety_schema
 
 
@@ -64,8 +64,8 @@ def restore_paper_tombstone(
         cursor = connection.execute(
             """UPDATE paper_tombstones SET restored_at=?
             WHERE restored_at IS NULL
-              AND ((? IS NOT NULL AND doi=?) OR (? IS NOT NULL AND fingerprint=?))""",
-            (utcnow(), doi, doi, fingerprint, fingerprint),
+              AND (doi=? OR (? IS NULL AND fingerprint=?))""",
+            (utcnow(), normalize_doi(doi), doi, fingerprint),
         )
         return cursor.rowcount > 0
 
@@ -97,9 +97,10 @@ def _has_human_data(related: dict[str, list[dict[str, object]]]) -> bool:
             "abstract_translation_source"
         ) == "human_edited":
             return True
-    for row in related.get("paper_processing_status", []):
-        if row.get("human_decision") not in {None, "undecided"} or row.get("human_note"):
-            return True
+    for table in ("paper_profile_reviews", "paper_processing_status"):
+        for row in related.get(table, []):
+            if row.get("human_decision") not in {None, "undecided"} or row.get("human_note"):
+                return True
     return bool(
         related.get("workflow_task_reviews")
         or related.get("workflow_task_review_migration_conflicts")
@@ -126,6 +127,7 @@ def remove_paper(database: Database, paper_id: int) -> PaperRemovalPreview:
     """Archive and remove one paper atomically; cascade deletes all dependent rows."""
     require_product_safety_schema(database)
     with database.connect() as connection:
+        connection.execute("BEGIN IMMEDIATE")
         paper = connection.execute("SELECT * FROM papers WHERE id=?", (paper_id,)).fetchone()
         if paper is None:
             raise ValueError("论文不存在或已被移除")
@@ -138,13 +140,26 @@ def remove_paper(database: Database, paper_id: int) -> PaperRemovalPreview:
             related_rows=sum(len(rows) for rows in related.values()),
         )
         archive = {"paper": dict(paper), "related": related, "schema_version": 1}
+        # A restored record may subsequently be removed again. Release only
+        # the old suppression keys, retaining the full archive for recovery.
+        if _has_column(connection, "paper_tombstones", "restored_at"):
+            connection.execute(
+                """UPDATE paper_tombstones SET doi=NULL, fingerprint='archived:'||id
+                   WHERE restored_at IS NOT NULL AND (doi=? OR (doi IS NULL AND fingerprint=?))""",
+                (paper["doi"], paper["fingerprint"]),
+            )
+        fingerprint = paper["fingerprint"]
+        if connection.execute(
+            "SELECT 1 FROM paper_tombstones WHERE fingerprint=?", (fingerprint,)
+        ).fetchone():
+            fingerprint = f"{fingerprint}:removed:{paper_id}"
         connection.execute(
             """INSERT INTO paper_tombstones
             (doi,fingerprint,journal_id,title,has_human_data,archived_json,removed_at)
             VALUES (?,?,?,?,?,?,?)""",
             (
                 paper["doi"],
-                paper["fingerprint"],
+                fingerprint,
                 paper["journal_id"],
                 paper["title"],
                 int(preview.has_human_data),
@@ -174,24 +189,5 @@ def paper_is_tombstoned(
     """Return whether a retrieved record was previously removed by the user."""
     require_product_safety_schema(database)
     doi = normalize_doi(paper.doi)
-    year = (
-        (paper.issue_date or paper.online_date).year
-        if (paper.issue_date or paper.online_date)
-        else None
-    )
-    fingerprint = fingerprint_paper(
-        paper.title, paper.authors[0] if paper.authors else "", year, str(journal_id)
-    )
     with database.connect() as connection:
-        restored_supported = _has_column(connection, "paper_tombstones", "restored_at")
-        suppressed = (
-            "AND restored_at IS NULL"
-            if restored_supported
-            else ""
-        )
-        row = connection.execute(
-            f"""SELECT 1 FROM paper_tombstones
-            WHERE ((? IS NOT NULL AND doi=?) OR fingerprint=?) {suppressed} LIMIT 1""",
-            (doi, doi, fingerprint),
-        ).fetchone()
-    return row is not None
+        return tombstone_matches(connection, doi, paper_fingerprint(paper, journal_id))

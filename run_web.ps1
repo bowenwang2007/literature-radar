@@ -14,6 +14,13 @@ if (-not (Test-Path -LiteralPath $App -PathType Leaf)) {
     exit 1
 }
 
+# Run the checkout, even when pip originally installed a wheel.
+& $Python -B -c "import importlib.util as u, sys; sys.exit(0 if all(u.find_spec(m) for m in ('streamlit','yaml','pydantic','httpx','openai')) else 1)"
+if ($LASTEXITCODE -ne 0) {
+    Write-Error "Python 环境已失效或依赖缺失。请按 docs/local.md 修复虚拟环境，原有论文库无需重建。"
+    exit 1
+}
+
 $Listeners = Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction SilentlyContinue
 $PortBusy = [bool]$Listeners
 if (-not $PortBusy) {
@@ -25,9 +32,11 @@ if ($PortBusy) {
     exit 1
 }
 
+$PreviousPythonPath = $env:PYTHONPATH
 $PreviousMode = $env:LITERATURE_RADAR_MODE
 Push-Location -LiteralPath $ProjectRoot
 try {
+    $env:PYTHONPATH = Join-Path $ProjectRoot "src"
     $env:LITERATURE_RADAR_MODE = "local"
     Write-Host "Literature Radar Local App"
     Write-Host "Python: $Python"
@@ -37,6 +46,7 @@ try {
     $Result = $LASTEXITCODE
 } finally {
     $env:LITERATURE_RADAR_MODE = $PreviousMode
+    $env:PYTHONPATH = $PreviousPythonPath
     Pop-Location
 }
 exit $Result

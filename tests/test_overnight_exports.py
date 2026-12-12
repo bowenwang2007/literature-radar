@@ -204,8 +204,9 @@ def test_overnight_exports_write_seven_scoped_files(tmp_path) -> None:
     assert len(mentor) == 2
     assert set(mentor[0]) >= {
         "paper_id", "中文标题", "英文标题", "作者", "期刊", "年份", "DOI",
-        "中文摘要", "自动判断", "判断依据", "人工决定", "判断理由",
+        "英文摘要", "中文摘要", "摘要来源",
     }
+    assert set(mentor[0]).isdisjoint({"自动判断", "判断依据", "人工决定", "判断理由", "用户备注"})
     research = _read_csv(paths.research_csv)
     assert set(research[0]) >= {
         "英文摘要", "摘要来源", "Provider轨迹", "education_centrality",
@@ -254,7 +255,7 @@ def test_export_declares_judgment_basis_and_never_overstates_it(tmp_path) -> Non
             {"final_model_decision": "relevant", "raw_response_json": "{}"},
             {"decision": "relevant", "screening_basis": "title_and_abstract"},
         )
-        == "完整判断"
+        == "题名与摘要初筛"
     )
     assert (
         _judgment_kind(

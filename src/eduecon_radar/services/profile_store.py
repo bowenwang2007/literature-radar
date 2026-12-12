@@ -30,12 +30,14 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from eduecon_radar.db import Database, utcnow
+from eduecon_radar.services.doi import source_doi_conflict
 from eduecon_radar.services.migrations import (
     DEFAULT_PROFILE_ID as DEFAULT_PROFILE_ID,
 )
 from eduecon_radar.services.migrations import (
     ProductSafetyMigrationRequired,
 )
+from eduecon_radar.services.paper_lifecycle_state import usable_translation_sql
 
 HUMAN_DECISIONS = ("undecided", "related", "irrelevant", "uncertain")
 
@@ -124,21 +126,85 @@ def assessment_fingerprint(
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
+def assessment_is_applicable(
+    profile_id: str, prompt_version: str | None, title: str, abstract: str | None,
+    fingerprint: str | None, basis: str | None,
+) -> bool:
+    """A title-only judgment can still be shown when a new abstract arrives."""
+    if not fingerprint:
+        return True  # Historical judgments have no recorded input hash.
+    identity = (profile_id, prompt_version or "", title)
+    return (
+        assessment_fingerprint(*identity, abstract) == fingerprint
+        or (basis == "title_only" and assessment_fingerprint(*identity, None) == fingerprint)
+    )
+
+
 def reflect_saved_assessment(paper: dict, fingerprint: str | None) -> None:
-    """A rediscovery can already have complete, evidence-matched research in this profile."""
+    """Show only guidance applicable to this edition of the title and abstract."""
     processing = paper["processing"]
-    if processing["status"] != "pending" or not fingerprint:
-        return
-    if not all(paper.get(key) for key in ("abstract", "chinese_abstract", "chinese_title")):
-        return
     if processing["classification"].get("decision") not in {"relevant", "irrelevant", "uncertain"}:
         return
-    current = assessment_fingerprint(
-        paper["profile_id"], processing.get("prompt_version") or "", paper["title"],
-        paper["abstract"],
+    basis = processing["classification"].get("screening_basis")
+    applicable = assessment_is_applicable(
+        paper["profile_id"], processing.get("prompt_version"), paper["title"],
+        paper["abstract"], fingerprint, basis,
     )
-    if current == fingerprint:
+    if not applicable:
+        processing["classification"] = {}
+    if not applicable or (basis == "title_only" and paper.get("abstract")):
+        if processing["status"] == "classified":
+            processing.update(status="pending", stage="pending")
+        return
+    if processing["status"] != "pending" or not fingerprint:
+        return
+    if not paper.get("abstract") and basis == "title_only" and paper.get("chinese_title"):
+        processing.update(status="classified", stage="title_only_screening")
+    elif basis == "deterministic_metadata_rule" or all(
+        paper.get(key) for key in ("abstract", "chinese_abstract", "chinese_title")
+    ):
         processing.update(status="classified", stage="complete")
+
+
+def needs_analysis(
+    database: Database, profile_id: str, paper_ids: tuple[int, ...]
+) -> tuple[int, ...]:
+    """Which rediscoveries still need work for this watch? Preserve retrieval order."""
+    if not paper_ids or not profile_schema_ready(database):
+        return paper_ids
+    with database.connect() as connection:
+        rows = connection.execute(
+            f"""SELECT p.id,p.doi,json_extract(p.source_metadata_json,'$.DOI') raw_doi,
+                       p.title,p.abstract,a.decision,a.screening_basis,
+                       a.prompt_version,a.input_fingerprint,
+                       {usable_translation_sql("title")} translated_title,
+                       {usable_translation_sql("abstract")} translated_abstract
+                FROM json_each(?) ids JOIN papers p ON p.id=ids.value
+                LEFT JOIN paper_translations pt ON pt.paper_id=p.id
+                LEFT JOIN paper_profile_assessments a ON a.profile_id=? AND a.paper_id=p.id
+                LEFT JOIN paper_profile_reviews r ON r.profile_id=? AND r.paper_id=p.id
+                WHERE COALESCE(r.human_decision,'undecided')='undecided'
+                ORDER BY ids.key""",
+            (json.dumps(paper_ids), profile_id, profile_id),
+        ).fetchall()
+    pending = []
+    for row in rows:
+        if source_doi_conflict(row["doi"], {"DOI": row["raw_doi"]}):
+            continue
+        abstract = row["abstract"]
+        if (
+            row["decision"] not in {"relevant", "irrelevant", "uncertain"}
+            or (abstract and row["screening_basis"] == "title_only")
+            or not assessment_is_applicable(
+                profile_id, row["prompt_version"], row["title"], abstract,
+                row["input_fingerprint"], row["screening_basis"],
+            )
+            or (row["screening_basis"] != "deterministic_metadata_rule" and (
+                not row["translated_title"] or (abstract and not row["translated_abstract"])
+            ))
+        ):
+            pending.append(int(row["id"]))
+    return tuple(pending)
 
 
 def record_assessment(
@@ -202,12 +268,15 @@ def record_human_reviews(
     profile_id: str,
     drafts: dict[int, tuple[str, str | None]],
     paper_ids: tuple[int, ...] | None = None,
+    run_id: int | None = None,
+    explicit: bool = False,
 ) -> tuple[int, ...]:
     """Save human decisions for one profile; returns the papers actually changed.
 
     ``paper_ids`` limits the scope to the papers the operator was looking at;
     when omitted, any paper in ``drafts`` is accepted (used by the backfill and
-    by targeted library actions).
+    by targeted library actions). Only explicit form submissions may withdraw
+    a decision or save a note without deciding. Batch defaults never do that.
     """
     normalized: dict[int, tuple[str, str | None]] = {}
     for paper_id, (decision, note) in drafts.items():
@@ -222,31 +291,36 @@ def record_human_reviews(
             for paper_id, draft in normalized.items()
             if paper_id in allowed
         }
+    if not normalized:
+        return ()
     saved: list[int] = []
     now = utcnow()
     with database.connect() as connection:
-        known = {
-            int(row["id"])
-            for row in connection.execute("SELECT id FROM papers").fetchall()
-        }
-        normalized = {
-            paper_id: draft
-            for paper_id, draft in normalized.items()
-            if paper_id in known
-        }
+        connection.execute("BEGIN IMMEDIATE")
         existing = {
-            int(row["paper_id"]): (str(row["human_decision"]), row["human_note"])
+            int(row["id"]): (row["human_decision"], row["human_note"])
             for row in connection.execute(
-                "SELECT paper_id,human_decision,human_note FROM paper_profile_reviews "
-                "WHERE profile_id=?",
-                (profile_id,),
+                """SELECT p.id,r.human_decision,r.human_note
+                FROM json_each(?) ids JOIN papers p ON p.id=ids.value
+                LEFT JOIN paper_profile_reviews r ON r.paper_id=p.id AND r.profile_id=?
+                WHERE ? IS NULL OR EXISTS (
+                    SELECT 1 FROM paper_processing_status ps
+                    JOIN sync_runs sr ON sr.id=ps.sync_run_id
+                    WHERE ps.paper_id=p.id AND ps.sync_run_id=? AND sr.profile_id=?
+                )""",
+                (json.dumps(list(normalized)), profile_id, run_id, run_id, profile_id),
             )
         }
+        if explicit and existing.keys() != normalized.keys():
+            raise ProfileStorageError("当前论文或研究方向已变化，请重新打开论文后再保存。")
         for paper_id, (decision, note) in normalized.items():
-            if decision == "undecided":
+            if paper_id not in existing or (decision == "undecided" and not explicit):
                 continue
-            if existing.get(paper_id) == (decision, note):
+            if existing[paper_id] == (decision, note):
                 continue
+            if decision == "undecided" and not note and existing[paper_id] == (None, None):
+                continue
+            decided_at = now if decision != "undecided" else None
             connection.execute(
                 """INSERT INTO paper_profile_reviews
                 (profile_id,paper_id,human_decision,human_note,decided_at,updated_at)
@@ -256,7 +330,14 @@ def record_human_reviews(
                   human_note=excluded.human_note,
                   decided_at=excluded.decided_at,
                   updated_at=excluded.updated_at""",
-                (profile_id, paper_id, decision, note, now, now),
+                (profile_id, paper_id, decision, note, decided_at, now),
+            )
+            connection.execute(
+                """UPDATE paper_processing_status
+                SET human_decision=?,human_note=?,human_decided_at=?,updated_at=?
+                WHERE paper_id=? AND sync_run_id IN
+                  (SELECT id FROM sync_runs WHERE profile_id=?)""",
+                (decision, note, decided_at, now, paper_id, profile_id),
             )
             saved.append(paper_id)
     return tuple(saved)

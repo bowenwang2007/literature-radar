@@ -5,7 +5,7 @@ from dataclasses import dataclass
 from typing import Any
 from urllib.parse import quote, urlencode, urlparse
 
-from eduecon_radar.services.doi import canonicalize_doi
+from eduecon_radar.services.doi import canonicalize_doi, source_doi_conflict
 
 REPEC_HANDLE_RE = re.compile(r"^RePEc:([A-Za-z0-9_-]+):([A-Za-z0-9_-]+):(.+)$", re.IGNORECASE)
 OPENALEX_WORK_RE = re.compile(r"^W\d+$", re.IGNORECASE)
@@ -26,6 +26,15 @@ class PaperAccess:
     preferred_url: str | None = None
     preferred_label: str | None = None
     preferred_kind: str | None = None
+
+
+def attach_source_metadata(paper: dict, metadata: dict) -> None:
+    """Keep unverified legacy links out of reading views and citation exports."""
+    paper["source_metadata"] = metadata
+    if source_doi_conflict(paper.get("doi"), metadata):
+        paper["source_doi_conflict"] = True
+        paper["source_url"] = None
+        paper["open_access_url"] = None
 
 
 def build_doi_url(doi: str | None) -> str | None:
@@ -122,6 +131,8 @@ def resolve_paper_access(
     identifier and final fallback.
     """
     doi_url = build_doi_url(doi)
+    if source_doi_conflict(doi, source_metadata):
+        return PaperAccess(doi_url)
     public_oa = _safe_public_url(open_access_url)
     if public_oa:
         return PaperAccess(doi_url, public_oa, "开放版本", "open_access")

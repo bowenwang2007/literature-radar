@@ -37,6 +37,12 @@ def canonicalize_doi(value: str | None) -> str | None:
     return normalized if validate_doi_syntax(normalized) else None
 
 
+def source_doi_conflict(doi: str | None, metadata: dict | None) -> bool:
+    """Some legacy imports retained a different record's provider payload."""
+    source = canonicalize_doi((metadata or {}).get("DOI"))
+    return bool(doi and source and source != canonicalize_doi(doi))
+
+
 def validate_doi_syntax(value: str | None) -> bool:
     if not value or len(value) > 2048 or any(character.isspace() for character in value):
         return False

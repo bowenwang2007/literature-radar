@@ -8,6 +8,7 @@ migration also breaks these.
 from __future__ import annotations
 
 import json
+import sqlite3
 from pathlib import Path
 
 import pytest
@@ -281,6 +282,89 @@ def test_human_review_is_independent_per_profile(tmp_path: Path) -> None:
     assert rows[labor_run] == "irrelevant"
 
 
+def test_explicit_undecided_note_resume_atomic_save_and_withdrawal(tmp_path):
+    db = _database(tmp_path)
+    profile = "education_economics"
+    pid = _paper(db, doi="10.1000/a", title="T", abstract="A")
+    run = _run(db, profile_id=profile, paper_ids=(pid,))
+    draft = {pid: ("undecided", "check identification")}
+    assert pipeline.save_human_decisions(db, run, draft) == ()
+    assert pipeline.save_human_decisions(db, run, draft, explicit=True) == (pid,)
+    assert pipeline.save_human_decisions(db, run, draft, explicit=True) == ()
+    later = _run(db, profile_id=profile, paper_ids=(pid,))
+    db = Database(db.path)
+    assert pipeline.sync_run_papers(db, later)[0]["reviewer_notes"] == "check identification"
+    assert pipeline.save_human_decisions(db, run, {pid: ("related", "save")}) == (pid,)
+    with db.connect() as conn:
+        conn.execute("""CREATE TRIGGER mirror_error BEFORE UPDATE ON paper_processing_status
+                     BEGIN SELECT RAISE(ABORT, 'interrupted'); END""")
+    with pytest.raises(sqlite3.IntegrityError):
+        pipeline.save_human_decisions(db, run, draft, explicit=True)
+    assert profile_store.reviews_for(db, profile, (pid,))[pid].human_note == "save"
+    with db.connect() as conn:
+        conn.execute("DROP TRIGGER mirror_error")
+    assert pipeline.save_human_decisions(db, run, draft, explicit=True) == (pid,)
+    assert pipeline.sync_run_papers(db, later)[0]["human_decision"] == "undecided"
+    with pytest.raises(profile_store.ProfileStorageError):
+        pipeline.save_human_decisions(db, run, {pid + 1: ("related", None)}, explicit=True)
+
+
+def test_watch_resume_and_profile_isolation(tmp_path):
+    from eduecon_radar.services.overnight_exports import collect_run_papers
+    from eduecon_radar.services.paper_lifecycle_state import paper_lifecycle_state
+    from eduecon_radar.services.translation import save_human_translation
+
+    db = _database(tmp_path)
+    profile, other = "education_economics", "labor_economics"
+    pid = _paper(db, doi="10.1000/a", title="T", abstract="A")
+    run = _run(db, profile_id=profile, paper_ids=(pid,))
+    _assess(db, profile_id=profile, run_id=run, paper_id=pid, decision="relevant",
+            basis="title_and_abstract", prompt_version="v1")
+    assert profile_store.needs_analysis(db, profile, (pid,)) == (pid,)
+    save_human_translation(db, pid, chinese_title="标题", chinese_abstract="原文摘要译文")
+    assert profile_store.needs_analysis(db, profile, (pid,)) == ()
+    assert profile_store.needs_analysis(db, other, (pid,)) == (pid,)
+    with db.connect() as conn:
+        conn.execute("UPDATE papers SET abstract='A changed' WHERE id=?", (pid,))
+    assert profile_store.needs_analysis(db, profile, (pid,)) == (pid,)
+    assert not pipeline.sync_run_papers(db, run)[0]["processing"]["classification"]
+    assert pipeline.resumable_paper_ids(db, run) == (pid,)
+    pipeline.save_human_decisions(db, run, {pid: ("related", "my note")})
+    assert profile_store.needs_analysis(db, profile, (pid,)) == ()
+    other_lifecycle = paper_lifecycle_state(db, pid, profile_id=other)
+    assert other_lifecycle.human_decision == "undecided"
+    assert not other_lifecycle.screening.has_judgment
+    other_snapshot = pipeline.sync_run_papers(db, run, profile_id=other)[0]
+    assert other_snapshot["reviewer_notes"] is None
+    assert other_snapshot["human_decision"] == "undecided"
+    assert not other_snapshot["processing"]["classification"]
+    assert collect_run_papers(db, (pid,), profile_id=other)[0]["human_note"] == ""
+    assert collect_run_papers(db, (pid,), profile_id=profile)[0]["human_note"] == "my note"
+
+
+def test_workbench_summary_selected_paper_and_share_privacy(tmp_path):
+    db = _database(tmp_path)
+    a = _paper(db, doi="10.1000/a", title="First title", abstract="A")
+    b = _paper(db, doi="10.1000/b", title="Second title", abstract="B")
+    with db.connect() as conn:
+        conn.execute("UPDATE papers SET source_metadata_json=? WHERE id=?",
+                     (json.dumps({"abstract_source": "publisher_excerpt"}), a))
+    run = _run(db, profile_id="education_economics", paper_ids=(a, b))
+    pipeline.save_human_decisions(db, run, {a: ("related", "private"), b: ("irrelevant", None)})
+    summary = pipeline.sync_run_snapshot(db, run, summary_only=True)
+    full = pipeline.sync_run_snapshot(db, run)
+    assert summary["counts"] == full["counts"]
+    assert summary["papers"][0]["source_metadata"] == {}
+    assert pipeline.sync_run_papers(db, run, paper_ids=(a,)) == full["papers"][:1]
+    assert pipeline.sync_run_papers(db, run, paper_ids=()) == []
+    for export in (pipeline.export_mentor_csv, pipeline.export_mentor_markdown):
+        payload = export(full["papers"])
+        assert "private" not in payload and "human_note" not in payload
+        assert "10.1000/a" in payload and "10.1000/b" in payload
+        assert "[Abstract excerpt]" in payload
+    assert "private" in pipeline.export_research_csv(full["papers"])
+
+
 def test_ai_assessment_never_overwrites_human_review(tmp_path: Path) -> None:
     database = _database(tmp_path)
     paper_id = _paper(database, doi="10.1/protect", title="T", abstract="A")
@@ -318,6 +402,25 @@ def test_assessment_fingerprint_changes_when_abstract_arrives(tmp_path: Path) ->
     title_only = profile_store.assessment_fingerprint("p", "v1", "T", None)
     with_abstract = profile_store.assessment_fingerprint("p", "v1", "T", "A")
     assert title_only != with_abstract
+
+
+def test_legacy_title_only_remains_visible_but_resumes_after_abstract_arrival(tmp_path):
+    db = _database(tmp_path)
+    profile = "education_economics"
+    pid = _paper(db, doi="10.1000/old-title", title="Title", abstract="")
+    run = _run(db, profile_id=profile, paper_ids=(pid,))
+    profile_store.record_assessment(
+        db, profile_id=profile, paper_id=pid, model_name="old", prompt_version="legacy",
+        classification={"decision": "uncertain", "screening_basis": "title_only"},
+    )
+    with db.connect() as conn:
+        conn.execute("UPDATE paper_processing_status SET status='classified'")
+    assert pipeline.resumable_paper_ids(db, run) == ()
+    with db.connect() as conn:
+        conn.execute("UPDATE papers SET abstract='New material'")
+    assert pipeline.resumable_paper_ids(db, run) == (pid,)
+    processing = pipeline.sync_run_papers(db, run)[0]["processing"]
+    assert processing["classification"]["screening_basis"] == "title_only"
 
 
 # --- legacy backfill -------------------------------------------------------

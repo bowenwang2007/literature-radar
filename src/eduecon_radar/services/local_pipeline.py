@@ -33,6 +33,7 @@ from eduecon_radar.services.paper_lifecycle_state import (
     translation_ready,
     usable_translation_sql,
 )
+from eduecon_radar.services.source_traceability import attach_source_metadata
 from eduecon_radar.services.ui_labels import zh_status
 
 LOGGER = logging.getLogger(__name__)
@@ -82,7 +83,7 @@ def resumable_paper_ids(
     """Prefer earlier attempts so repeated failures cannot starve untouched papers."""
     return tuple(
         int(paper["id"])
-        for paper in sorted(sync_run_papers(database, sync_run_id),
+        for paper in sorted(sync_run_papers(database, sync_run_id, summary_only=True),
                             key=lambda p: int(p["processing"].get("attempts") or 0))
         if str((paper.get("processing") or {}).get("status") or "pending")
         in RESUMABLE_PROCESSING_STATUSES
@@ -233,7 +234,10 @@ def lifecycle_invariant_report(
 
     rows: list[dict[str, object]] = []
     for paper_id in paper_ids:
-        state = paper_lifecycle_state(database, paper_id)
+        state = paper_lifecycle_state(
+            database, paper_id,
+            profile_id=run_profile_id(database, sync_run_id) if sync_run_id else None,
+        )
         if state is None:
             continue
         with database.connect() as connection:
@@ -410,7 +414,8 @@ def _update_status(
 
 
 def sync_run_papers(
-    database: Database, run_id: int, *, profile_id: str | None = None
+    database: Database, run_id: int, *, profile_id: str | None = None,
+    paper_ids: tuple[int, ...] | None = None, summary_only: bool = False,
 ) -> list[dict[str, object]]:
     """Papers discovered by one retrieval run, judged under one profile.
 
@@ -419,12 +424,25 @@ def sync_run_papers(
     wins over the historical run-scoped column, so switching profiles really
     switches the answers instead of showing the first profile's decision twice.
     """
-    profile = profile_id or run_profile_id(database, run_id)
+    if paper_ids == ():
+        return []
+    run_profile = run_profile_id(database, run_id)
+    profile = profile_id or run_profile
     profiles_ready = profile_store.profile_schema_ready(database)
+    selection = ""
+    values: list[object] = [run_id]
+    if paper_ids is not None:
+        selection = " AND ps.paper_id IN (SELECT value FROM json_each(?))"
+        values.append(json.dumps(paper_ids))
+    detail = (
+        "NULL authors_json,NULL source_metadata_json,NULL title_translation_json,"
+        "NULL abstract_retrieval_json" if summary_only else
+        "p.authors_json,p.source_metadata_json,ps.title_translation_json,ps.abstract_retrieval_json"
+    )
     with database.connect() as connection:
         rows = connection.execute(
-            f"""SELECT p.id,p.title,p.abstract,p.authors_json,p.doi,p.source_url,
-            p.open_access_url,p.volume,p.issue,p.publisher,p.source_metadata_json,
+            f"""SELECT p.id,p.title,p.abstract,{detail},p.doi,p.source_url,
+            p.open_access_url,p.volume,p.issue,p.publisher,
             COALESCE(p.issue_date,p.online_date) publication_date,j.name journal,
             {usable_translation_sql("title")} chinese_title,
             {usable_translation_sql("abstract")} chinese_abstract,pt.title_translation_status,
@@ -432,29 +450,32 @@ def sync_run_papers(
             pt.abstract_translation_source,pt.model_name translation_model_name,
             pt.prompt_version translation_prompt_version,
             ps.status processing_status,ps.stage,ps.attempts,
-            ps.classification_json,ps.title_translation_json,
-            ps.abstract_retrieval_json,ps.human_decision,ps.human_note,
+            ps.classification_json,ps.human_decision,ps.human_note,
             ps.model_name,ps.prompt_version,ps.classified_at,
             ps.error_type,ps.error_message
             FROM paper_processing_status ps
             JOIN papers p ON p.id=ps.paper_id
             JOIN journals j ON j.id=p.journal_id
             LEFT JOIN paper_translations pt ON pt.paper_id=p.id
-            WHERE ps.sync_run_id=?
+            WHERE ps.sync_run_id=?{selection}
             ORDER BY p.id""",
-            (run_id,),
+            values,
         ).fetchall()
     result = []
     for row in rows:
         item = dict(row)
-        item["authors"] = json.loads(item.pop("authors_json") or "[]")
-        metadata = json.loads(item.pop("source_metadata_json") or "{}")
-        item["source_metadata"] = metadata
+        item["authors"] = json.loads(data) if (data := item.pop("authors_json")) else []
+        metadata = json.loads(data) if (data := item.pop("source_metadata_json")) else {}
+        attach_source_metadata(item, metadata)
         item["abstract_source"] = metadata.get("abstract_source")
         item["abstract_enrichment"] = metadata.get("abstract_enrichment")
         classification = json.loads(item.pop("classification_json") or "{}")
-        title_translation = json.loads(item.pop("title_translation_json") or "{}")
-        abstract_retrieval = json.loads(item.pop("abstract_retrieval_json") or "{}")
+        title_translation = (
+            json.loads(data) if (data := item.pop("title_translation_json")) else {}
+        )
+        abstract_retrieval = (
+            json.loads(data) if (data := item.pop("abstract_retrieval_json")) else {}
+        )
         item["processing"] = {
             "status": item.pop("processing_status") or "pending",
             "stage": item.pop("stage") or "pending",
@@ -472,6 +493,16 @@ def sync_run_papers(
         item["reviewer_notes"] = item.pop("human_note")
         item["profile_id"] = profile
         item["assessment_source"] = "run_snapshot"
+        if profiles_ready and profile != run_profile:
+            # The retrieval supplied by the caller only contributes citations.
+            # Never inherit a different direction's notes, status or suggestion.
+            item["human_decision"] = "undecided"
+            item["reviewer_notes"] = None
+            item["processing"].update(
+                status="pending", stage="pending", classification={}, model_name=None,
+                prompt_version=None, classified_at=None, attempts=0,
+                error_type=None, error_message=None,
+            )
         result.append(item)
     if result:
         paper_ids = tuple(int(item["id"]) for item in result)
@@ -596,6 +627,7 @@ def sync_run_snapshot(
     run_id: int,
     *,
     run: dict[str, object] | None = None,
+    summary_only: bool = False,
 ) -> dict[str, object]:
     if run is not None and int(run["id"]) != run_id:
         raise ValueError("provided sync run does not match run_id")
@@ -606,7 +638,7 @@ def sync_run_snapshot(
                 break
     if run is None:
         raise ValueError(f"sync run not found: {run_id}")
-    papers = sync_run_papers(database, run_id)
+    papers = sync_run_papers(database, run_id, summary_only=summary_only)
     return {
         "run": run,
         "papers": papers,
@@ -669,7 +701,10 @@ def translate_titles_for_paper_ids(
     with database.connect() as connection:
         for paper_id in paper_ids:
             row = by_id.get(paper_id)
-            if row and row["chinese_title"]:
+            if row and translation_ready(
+                row["chinese_title"], row["title_translation_status"],
+                row["title_translation_source"],
+            ):
                 status = (
                     "manual_title_preserved"
                     if row["title_translation_source"] == "human_edited"
@@ -781,6 +816,10 @@ def process_batch(
         "input_tokens": 0,
         "output_tokens": 0,
     }
+    saved = (
+        profile_store.assessments_for(database, profile, paper_ids)
+        if profiles_ready else {}
+    )
     for paper_id in paper_ids:
         row = _paper_row(database, paper_id)
         if not row:
@@ -788,11 +827,14 @@ def process_batch(
             continue
         with database.connect() as connection:
             status_row = connection.execute(
-                "SELECT status,attempts FROM paper_processing_status "
+                "SELECT status,stage,attempts FROM paper_processing_status "
                 "WHERE sync_run_id=? AND paper_id=?",
                 (run_id, paper_id),
             ).fetchone()
-        prior_processing_status = status_row["status"] if status_row else "pending"
+        retry_screening = bool(
+            status_row and status_row["status"] == "needs_retry"
+            and status_row["stage"] not in {"abstract_translation", "awaiting_abstract_retrieval"}
+        )
         _update_status(
             database, run_id, paper_id, status="processing", stage="abstract_retrieval",
             attempts=int(status_row["attempts"] or 0) + 1 if status_row else 1,
@@ -806,6 +848,17 @@ def process_batch(
             )
             row = _paper_row(database, paper_id)
             has_abstract = bool((row.get("abstract") or "").strip())
+        prior = saved.get(paper_id)
+        version = _screening_prompt_version(services)
+        can_reuse = (
+            prior and prior.is_judgment and not retry_screening
+            and prior.prompt_version == version
+            and prior.model_name == getattr(services.screening, "model", None)
+            and prior.input_fingerprint == profile_store.assessment_fingerprint(
+                profile, version, row["title"], row["abstract"]
+            )
+            and prior.screening_basis == ("title_and_abstract" if has_abstract else "title_only")
+        )
         if not has_abstract:
             metadata = json.loads(row.get("source_metadata_json") or "{}")
             audit = dict(metadata.get("abstract_enrichment") or {})
@@ -852,13 +905,19 @@ def process_batch(
                 )
                 result["completed"].append(paper_id)
                 continue
+            if can_reuse:
+                _update_status(
+                    database, run_id, paper_id, status="classified", stage="title_only_screening"
+                )
+                result["needs_abstract"].append(paper_id)
+                continue
             if services.screening is not None:
                 title_outcome = None
                 try:
                     title_outcome = services.screening.screen_paper(
                         paper_id,
                         task_id=None,
-                        force=prior_processing_status == "needs_retry",
+                        force=retry_screening,
                     )
                 except Exception:
                     LOGGER.exception(
@@ -961,6 +1020,10 @@ def process_batch(
                 )
                 result["needs_retry"].append(paper_id)
                 continue
+        if can_reuse:
+            _update_status(database, run_id, paper_id, status="classified", stage="complete")
+            result["completed"].append(paper_id)
+            continue
         if services.screening is None:
             _update_status(
                 database,
@@ -974,7 +1037,7 @@ def process_batch(
         outcome = services.screening.screen_paper(
             paper_id,
             task_id=None,
-            force=prior_processing_status == "needs_retry",
+            force=retry_screening,
         )
         result["ai_calls"] = int(result["ai_calls"]) + int(outcome.ai_calls)
         # Token usage travels with the call count: recording that a run made N
@@ -1051,6 +1114,7 @@ def save_human_decisions(
     drafts: dict[int, tuple[str, str | None]],
     *,
     profile_id: str | None = None,
+    explicit: bool = False,
 ) -> tuple[int, ...]:
     """Save human decisions for the run's profile.
 
@@ -1059,55 +1123,35 @@ def save_human_decisions(
     rows **of the same profile**, so a freshly created run agrees with the
     library while another profile's decisions stay untouched.
     """
+    if profile_store.profile_schema_ready(database):
+        return profile_store.record_human_reviews(
+            database,
+            profile_id=profile_id or run_profile_id(database, run_id),
+            drafts=drafts,
+            run_id=run_id,
+            explicit=explicit,
+        )
     normalized = {}
     for paper_id, (decision, note) in drafts.items():
         decision = str(decision or "").strip().casefold() or "undecided"
         if decision not in {"related", "irrelevant", "uncertain", "undecided"}:
             raise ValueError("Unsupported human decision")
         normalized[paper_id] = (decision, (note or "").strip() or None)
-    profile = profile_id or run_profile_id(database, run_id)
-    if profile_store.profile_schema_ready(database):
-        with database.connect() as connection:
-            run_paper_ids = tuple(
-                int(row["paper_id"])
-                for row in connection.execute(
-                    "SELECT paper_id FROM paper_processing_status WHERE sync_run_id=?",
-                    (run_id,),
-                ).fetchall()
-            )
-        saved = list(
-            profile_store.record_human_reviews(
-                database,
-                profile_id=profile,
-                drafts=normalized,
-                paper_ids=run_paper_ids,
-            )
-        )
-        now = utcnow()
-        with database.connect() as connection:
-            for paper_id in saved:
-                draft = normalized[paper_id]
-                connection.execute(
-                    """UPDATE paper_processing_status
-                    SET human_decision=?,human_note=?,human_decided_at=?,updated_at=?
-                    WHERE paper_id=? AND sync_run_id IN
-                        (SELECT id FROM sync_runs WHERE profile_id=?)""",
-                    (*draft, now, now, paper_id, profile),
-                )
-        return tuple(saved)
-
     saved = []
     now = utcnow()
     with database.connect() as connection:
+        connection.execute("BEGIN IMMEDIATE")
         rows = connection.execute(
             """SELECT paper_id,human_decision,human_note
-            FROM paper_processing_status WHERE sync_run_id=?""",
-            (run_id,),
+            FROM paper_processing_status WHERE sync_run_id=?
+            AND paper_id IN (SELECT value FROM json_each(?))""",
+            (run_id, json.dumps(list(normalized))),
         ).fetchall()
-    current = {int(row["paper_id"]): (row["human_decision"], row["human_note"]) for row in rows}
-    with database.connect() as connection:
+        current = {int(row["paper_id"]): (row["human_decision"], row["human_note"]) for row in rows}
+        if explicit and current.keys() != normalized.keys():
+            raise ValueError("论文已移除，请重新打开论文。")
         for paper_id, draft in normalized.items():
-            if draft[0] == "undecided":
+            if draft[0] == "undecided" and not explicit:
                 continue
             if paper_id not in current or current.get(paper_id) == draft:
                 continue
@@ -1120,7 +1164,7 @@ def save_human_decisions(
                 """UPDATE paper_processing_status
                 SET human_decision=?,human_note=?,human_decided_at=?,updated_at=?
                 WHERE paper_id=?""",
-                (*draft, now, now, paper_id),
+                (*draft, now if draft[0] != "undecided" else None, now, paper_id),
             )
             saved.append(paper_id)
     return tuple(saved)
@@ -1149,50 +1193,17 @@ def retranslate_abstract(
             task_id=None,
         )
     )
+    record_run_ai_usage(
+        database, run_id, ai_calls=stats.ai_calls,
+        input_tokens=stats.input_tokens, output_tokens=stats.output_tokens,
+    )
     if stats.failed:
         raise RuntimeError(
             "Abstract translation failed: " + "; ".join(stats.failure_reasons)[:500]
         )
-    if services.screening is not None:
-        outcome = services.screening.screen_paper(
-            paper_id,
-            task_id=None,
-            force=True,
-        )
-        status = (
-            "classified"
-            if outcome.status == "classified"
-            else "needs_retry"
-            if outcome.status == "needs_retry"
-            else "needs_manual_abstract"
-        )
-        _update_status(
-            database,
-            run_id,
-            paper_id,
-            status=status,
-            stage="complete" if status == "classified" else "strong_classification",
-        )
-        if status == "classified":
-            _record_profile_assessment(
-                database,
-                profiles_ready=profile_store.profile_schema_ready(database),
-                profile_id=services_profile_id(database, run_id, services),
-                run_id=run_id,
-                paper_id=paper_id,
-                classification=dict(outcome.classification),
-                model_name=getattr(services.screening, "model", None),
-                prompt_version=_screening_prompt_version(services),
-            )
-        return {"ai_calls": stats.ai_calls + int(outcome.ai_calls or 0)}
-    _update_status(
-        database,
-        run_id,
-        paper_id,
-        status="abstract_ready",
-        stage="abstract_translation",
-    )
-    return {"ai_calls": stats.ai_calls}
+    # Screening uses the English original. Refreshing only the Chinese
+    # translation leaves the assessment and processing stage unchanged.
+    return {"ai_calls": stats.ai_calls, "translated": bool(stats.abstracts_translated)}
 
 
 def library_processing_run(database: Database, paper_id: int, profile_id: str | None) -> int:
@@ -1276,7 +1287,12 @@ def rescreen_paper(
 ) -> dict[str, object]:
     if services.screening is None:
         raise ValueError("Screening service is not configured")
+    row = _paper_row(database, paper_id)
     outcome = services.screening.screen_paper(paper_id, task_id=None, force=True)
+    record_run_ai_usage(
+        database, run_id, ai_calls=outcome.ai_calls,
+        input_tokens=outcome.input_tokens, output_tokens=outcome.output_tokens,
+    )
     status = (
         "classified"
         if outcome.status == "classified"
@@ -1301,24 +1317,39 @@ def rescreen_paper(
             classification=dict(outcome.classification),
             model_name=getattr(services.screening, "model", None),
             prompt_version=_screening_prompt_version(services),
+            title=row["title"],
+            abstract=row["abstract"],
         )
-    return outcome.classification
+    return {**outcome.classification, "status": status}
 
 
 def status_label(status: str) -> str:
     return zh_status(status)
 
 
+def export_abstracts(paper: dict[str, object]) -> tuple[str, str]:
+    """Preserve the scope of evidence when a reader takes an excerpt offline."""
+    english = str(paper.get("abstract") or "")
+    chinese = str(paper.get("chinese_abstract") or "")
+    if paper.get("abstract_source") == "publisher_excerpt":
+        if english:
+            english = "[Abstract excerpt] " + english
+        if chinese:
+            chinese = "【摘要节选译文】" + chinese
+    return english, chinese
+
+
 def export_mentor_csv(papers: list[dict[str, object]]) -> str:
     fields = [
         "paper_id", "doi", "original_title", "chinese_title", "authors",
         "journal", "publication_date", "original_abstract", "abstract_source",
-        "chinese_abstract", "abstract_translation_source", "source_url", "human_note",
+        "chinese_abstract", "abstract_translation_source", "source_url",
     ]
     output = io.StringIO(newline="")
     writer = csv.DictWriter(output, fieldnames=fields, extrasaction="ignore")
     writer.writeheader()
     for paper in papers:
+        english, chinese = export_abstracts(paper)
         writer.writerow(
             {
                 "paper_id": paper["id"],
@@ -1328,15 +1359,14 @@ def export_mentor_csv(papers: list[dict[str, object]]) -> str:
                 "authors": "; ".join(paper.get("authors") or []),
                 "journal": paper.get("journal") or "",
                 "publication_date": paper.get("publication_date") or "",
-                "original_abstract": paper.get("abstract") or "",
+                "original_abstract": english,
                 "abstract_source": paper.get("abstract_source") or "",
-                "chinese_abstract": paper.get("chinese_abstract") or "",
+                "chinese_abstract": chinese,
                 "abstract_translation_source": paper.get(
                     "abstract_translation_source"
                 )
                 or "",
                 "source_url": paper.get("source_url") or "",
-                "human_note": paper.get("reviewer_notes") or "",
             }
         )
     return "\ufeff" + output.getvalue()
@@ -1355,6 +1385,7 @@ def export_research_csv(papers: list[dict[str, object]]) -> str:
     writer = csv.DictWriter(output, fieldnames=fields, extrasaction="ignore")
     writer.writeheader()
     for paper in papers:
+        english, chinese = export_abstracts(paper)
         classification = dict(paper.get("processing", {}).get("classification") or {})
         writer.writerow(
             {
@@ -1369,9 +1400,9 @@ def export_research_csv(papers: list[dict[str, object]]) -> str:
                 "authors": "; ".join(paper.get("authors") or []),
                 "journal": paper.get("journal") or "",
                 "publication_date": paper.get("publication_date") or "",
-                "original_abstract": paper.get("abstract") or "",
+                "original_abstract": english,
                 "abstract_source": paper.get("abstract_source") or "",
-                "chinese_abstract": paper.get("chinese_abstract") or "",
+                "chinese_abstract": chinese,
                 "abstract_translation_source": paper.get(
                     "abstract_translation_source"
                 )
@@ -1393,8 +1424,7 @@ def export_research_csv(papers: list[dict[str, object]]) -> str:
 def export_mentor_markdown(papers: list[dict[str, object]]) -> str:
     lines = ["# Literature Radar 文献清单", ""]
     for paper in papers:
-        if paper.get("human_decision") != "related":
-            continue
+        english, chinese = export_abstracts(paper)
         lines.extend(
             [
                 f"## {paper['title']}",
@@ -1406,17 +1436,13 @@ def export_mentor_markdown(papers: list[dict[str, object]]) -> str:
                 f"**DOI：** {paper.get('doi') or 'Unavailable'}",
                 f"**Source Link：** {paper.get('source_url') or 'Unavailable'}",
                 "",
-                "### Original Abstract / 论文原版摘要",
+                "### Original Abstract / 英文摘要",
                 "",
-                str(paper.get("abstract") or "Original abstract unavailable."),
+                english or "Original abstract unavailable.",
                 "",
                 "### Chinese Abstract Translation / 中文摘要翻译",
                 "",
-                str(paper.get("chinese_abstract") or "Chinese translation unavailable."),
-                "",
-                "### Human Note / 人工备注",
-                "",
-                str(paper.get("reviewer_notes") or ""),
+                chinese or "Chinese translation unavailable.",
                 "",
             ]
         )
@@ -1426,6 +1452,7 @@ def export_mentor_markdown(papers: list[dict[str, object]]) -> str:
 def export_research_markdown(papers: list[dict[str, object]]) -> str:
     lines = ["# Literature Radar 文献研究记录", ""]
     for paper in papers:
+        english, chinese = export_abstracts(paper)
         processing = dict(paper.get("processing") or {})
         classification = dict(processing.get("classification") or {})
         lines.extend(
@@ -1449,11 +1476,11 @@ def export_research_markdown(papers: list[dict[str, object]]) -> str:
                 "",
                 "### Original Abstract",
                 "",
-                str(paper.get("abstract") or "Original abstract unavailable."),
+                english or "Original abstract unavailable.",
                 "",
                 "### Chinese Abstract Translation",
                 "",
-                str(paper.get("chinese_abstract") or "Chinese translation unavailable."),
+                chinese or "Chinese translation unavailable.",
                 "",
             ]
         )

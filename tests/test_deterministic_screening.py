@@ -414,6 +414,27 @@ def test_unchanged_input_reuses_screening_without_calls(tmp_path) -> None:
     assert outcome.status == "classified"
 
 
+def test_profile_round_trip_reuses_original_and_failed_refresh_keeps_it(tmp_path):
+    db = _database(tmp_path)
+    recorder = CallRecorder(_primary())
+    education = _service(db, recorder)
+    labor = _service(db, recorder)
+    labor.prompt_version = "labor-v1"
+    assert not education.screen_paper(1).reused
+    assert education.screen_paper(1).reused
+    assert not labor.screen_paper(1).reused
+    assert education.screen_paper(1).reused
+    assert recorder.primary_calls == 2
+    failed = education.screen_paper(1, force=True)  # no review response
+    assert failed.status == "needs_retry"
+    assert education.screen_paper(1).reused
+    assert labor.screen_paper(1).reused
+    assert recorder.primary_calls == 3
+    education.model = "another-model"
+    assert not education.screen_paper(1).reused
+    assert recorder.primary_calls == 4
+
+
 def test_force_rescreen_creates_new_row_and_stales_old(tmp_path) -> None:
     database = _database(tmp_path)
     recorder = CallRecorder(_primary())
@@ -547,6 +568,6 @@ def test_prompt_version_upgrade_invalidates_reuse(tmp_path) -> None:
             "SELECT prompt_version,stale FROM paper_screenings ORDER BY id"
         ).fetchall()
     assert [tuple(row) for row in rows] == [
-        ("legacy-v0", 1),
+        ("legacy-v0", 0),  # May belong to another direction. Only matching versions expire.
         ("2026-07-31-screening-v1", 0),
     ]

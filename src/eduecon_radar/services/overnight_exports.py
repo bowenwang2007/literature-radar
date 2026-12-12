@@ -14,8 +14,9 @@ from pathlib import Path
 
 from eduecon_radar.db import Database
 from eduecon_radar.services import profile_store
-from eduecon_radar.services.local_pipeline import run_profile_id
+from eduecon_radar.services.local_pipeline import export_abstracts, run_profile_id
 from eduecon_radar.services.migrations import overnight_schema_ready
+from eduecon_radar.services.paper_lifecycle_state import usable_translation_sql
 
 
 @dataclass(frozen=True)
@@ -64,29 +65,24 @@ def collect_run_papers(
     resolved_profile = profile_id
     if resolved_profile is None and sync_run_id is not None:
         resolved_profile = run_profile_id(database, sync_run_id)
-    assessments: dict[int, dict[str, object]] = {}
+    assessments: dict[int, profile_store.Assessment] = {}
     profile_reviews: dict[int, dict[str, object]] = {}
-    if resolved_profile and profile_store.profile_schema_ready(database):
-        from eduecon_radar.services import profile_store as profile_store_module
-
-        assessments = {
-            paper_id: item.classification
-            for paper_id, item in profile_store_module.assessments_for(
-                database, resolved_profile, normalized
-            ).items()
-        }
+    scoped = resolved_profile and profile_store.profile_schema_ready(database)
+    if scoped:
+        assessments = profile_store.assessments_for(database, resolved_profile, normalized)
         profile_reviews = {
             paper_id: {
                 "human_decision": item.human_decision,
                 "reviewer_notes": item.human_note,
             }
-            for paper_id, item in profile_store_module.reviews_for(
+            for paper_id, item in profile_store.reviews_for(
                 database, resolved_profile, normalized
             ).items()
         }
     sql = f"""SELECT p.id,p.doi,p.title,p.abstract,p.authors_json,p.publisher,
         p.online_date,p.issue_date,p.source_url,p.source_metadata_json,
-        j.name journal,pt.chinese_title,pt.chinese_abstract,
+        j.name journal,{usable_translation_sql("title")} chinese_title,
+        {usable_translation_sql("abstract")} chinese_abstract,
         pt.abstract_translation_source,pt.title_translation_status,
         pt.abstract_translation_status
         FROM papers p JOIN journals j ON j.id=p.journal_id
@@ -95,7 +91,9 @@ def collect_run_papers(
     with database.connect() as connection:
         rows = [dict(row) for row in connection.execute(sql, list(normalized)).fetchall()]
         reviews: dict[int, dict] = {}
-        if task_id is not None:
+        # Never fall back to global pre-profile notes when the requested
+        # direction lacks a review of this paper.
+        if not scoped and task_id is not None:
             # Historical path: the retired workflow stored reviews per task.
             for row in connection.execute(
                 """SELECT paper_id,review_status,final_decision,reviewer_notes
@@ -103,7 +101,7 @@ def collect_run_papers(
                 (task_id,),
             ).fetchall():
                 reviews[int(row["paper_id"])] = dict(row)
-        else:
+        elif not scoped:
             for row in connection.execute(
                 """SELECT paper_id,status review_status,reviewer_note
                 FROM reviews WHERE paper_id IN ("""
@@ -119,7 +117,8 @@ def collect_run_papers(
                 reviews[int(item["paper_id"])] = item
         screening_rows: dict[int, dict] = {}
         status_rows: dict[int, dict] = {}
-        if sync_run_id is not None and overnight_schema_ready(database):
+        if (sync_run_id is not None and overnight_schema_ready(database)
+                and (not scoped or run_profile_id(database, sync_run_id) == resolved_profile)):
             for row in connection.execute(
                 """SELECT paper_id,human_decision,human_note,classification_json
                 FROM paper_processing_status WHERE sync_run_id=?""",
@@ -136,6 +135,12 @@ def collect_run_papers(
                 list(normalized),
             ).fetchall():
                 paper_id = int(row["paper_id"])
+                if scoped:
+                    assessment = assessments.get(paper_id)
+                    if not assessment or assessment.prompt_version != row["prompt_version"]:
+                        continue
+                    if assessment.model_name != row["model_name"]:
+                        continue
                 if paper_id not in screening_rows:
                     screening_rows[paper_id] = dict(row)
     papers = []
@@ -156,7 +161,18 @@ def collect_run_papers(
             classification = parsed
         # Canonical judgement first: the profile owns it.  The run-scoped
         # column is only a historical fallback.
-        classification = assessments.get(paper_id) or classification
+        if paper_id in assessments:
+            assessment = assessments[paper_id]
+            if profile_store.assessment_is_applicable(
+                assessment.profile_id, assessment.prompt_version, row["title"], row["abstract"],
+                assessment.input_fingerprint, assessment.screening_basis,
+            ):
+                classification = {
+                    **assessment.classification, "model_name": assessment.model_name,
+                    "prompt_version": assessment.prompt_version,
+                }
+            else:
+                classification = screening = {}
         review = profile_reviews.get(paper_id) or reviews.get(paper_id) or {}
         human_decision = (
             review.get("human_decision")
@@ -185,11 +201,11 @@ def collect_run_papers(
                 "classification": classification,
                 "review": review,
                 "human_decision": human_decision,
-                "human_note": review.get("human_note")
-                or review.get("reviewer_notes")
-                or review.get("reviewer_note")
-                or status.get("human_note")
-                or "",
+                "human_note": (
+                    review.get("reviewer_notes") if paper_id in profile_reviews else
+                    review.get("reviewer_notes") or review.get("reviewer_note")
+                    or status.get("human_note")
+                ) or "",
             }
         )
     return papers
@@ -198,35 +214,33 @@ def collect_run_papers(
 def _screening_values(paper: dict[str, object]) -> dict[str, object]:
     screening = paper.get("screening") or {}
     classification = paper.get("classification")
-    if not isinstance(screening, dict) or not screening:
-        return {
-            "automatic_decision": "",
-            "judgment_kind": _judgment_kind({}, classification),
-            "education_centrality": "",
-            "economic_relevance": "",
-            "evidence_sufficiency": "",
-            "confidence": "",
-            "evidence": [],
-            "topic_tags": [],
-            "model": "",
-            "prompt_version": "",
-            "reason": "",
-        }
+    if isinstance(classification, dict) and classification.get("decision"):
+        source = classification
+        evidence = [
+            item if isinstance(item, dict) else {"quote": str(item)}
+            for item in classification.get("evidence") or []
+        ]
+        topics = classification.get("topic_tags") or []
+    else:
+        source = screening
+        evidence = json.loads(screening.get("validated_evidence_json") or "[]") or json.loads(
+            screening.get("evidence_json") or "[]"
+        )
+        topics = json.loads(screening.get("topic_tags_json") or "[]")
     return {
-        "automatic_decision": screening.get("final_model_decision")
-        or screening.get("model_decision")
+        "automatic_decision": source.get("decision") or source.get("final_model_decision")
+        or source.get("model_decision")
         or "",
-        "judgment_kind": _judgment_kind(screening, paper.get("classification")),
-        "education_centrality": screening.get("education_centrality") or "",
-        "economic_relevance": screening.get("economic_relevance") or "",
-        "evidence_sufficiency": screening.get("evidence_sufficiency") or "",
-        "confidence": screening.get("confidence") or "",
-        "evidence": json.loads(screening.get("validated_evidence_json") or "[]")
-        or json.loads(screening.get("evidence_json") or "[]"),
-        "topic_tags": json.loads(screening.get("topic_tags_json") or "[]"),
-        "model": screening.get("model_name") or "",
-        "prompt_version": screening.get("prompt_version") or "",
-        "reason": screening.get("reason") or "",
+        "judgment_kind": _judgment_kind(screening, classification),
+        "education_centrality": source.get("education_centrality") or "",
+        "economic_relevance": source.get("economic_relevance") or "",
+        "evidence_sufficiency": source.get("evidence_sufficiency") or "",
+        "confidence": source.get("confidence") or "",
+        "evidence": evidence,
+        "topic_tags": topics,
+        "model": source.get("model_name") or "",
+        "prompt_version": source.get("prompt_version") or "",
+        "reason": source.get("reason") or "",
     }
 
 
@@ -451,6 +465,7 @@ def write_overnight_exports(
     screening_rows = []
     for paper in papers:
         screening = _screening_values(paper)
+        english, chinese = export_abstracts(paper)
         mentor_rows.append(
             {
                 "paper_id": paper["paper_id"],
@@ -460,18 +475,18 @@ def write_overnight_exports(
                 "期刊": paper["journal"],
                 "年份": paper["year"],
                 "DOI": paper["doi"],
-                "中文摘要": paper["chinese_abstract"],
-                "自动判断": screening["automatic_decision"],
-                "判断依据": screening["judgment_kind"],
-                "人工决定": paper["human_decision"],
-                "判断理由": screening["reason"],
+                "英文摘要": english,
+                "中文摘要": chinese,
+                "摘要来源": paper["abstract_source"],
             }
         )
         research_rows.append(
             {
                 **mentor_rows[-1],
-                "英文摘要": paper["abstract"],
-                "摘要来源": paper["abstract_source"],
+                "自动判断": screening["automatic_decision"],
+                "判断依据": screening["judgment_kind"],
+                "人工决定": paper["human_decision"],
+                "判断理由": screening["reason"],
                 "Provider轨迹": _provider_trail(paper),
                 "education_centrality": screening["education_centrality"],
                 "economic_relevance": screening["economic_relevance"],
@@ -574,7 +589,7 @@ def write_overnight_exports(
             mentor_rows,
             [
                 "paper_id", "中文标题", "英文标题", "作者", "期刊", "年份", "DOI",
-                "中文摘要", "自动判断", "判断依据", "人工决定", "判断理由",
+                "英文摘要", "中文摘要", "摘要来源",
             ],
         ),
         encoding="utf-8-sig",

@@ -203,26 +203,21 @@ def paper_lifecycle_state(
             LEFT JOIN paper_translations pt ON pt.paper_id=p.id
             LEFT JOIN paper_processing_status ps
               ON ps.paper_id=p.id
-             AND ps.sync_run_id=(SELECT MAX(sync_run_id)
-                                 FROM paper_processing_status
-                                 WHERE paper_id=p.id)
+             AND ps.sync_run_id=(SELECT MAX(history.sync_run_id)
+                                 FROM paper_processing_status history
+                                 JOIN sync_runs r ON r.id=history.sync_run_id
+                                 WHERE history.paper_id=p.id
+                                   AND (? IS NULL OR r.profile_id=?))
             LEFT JOIN sync_runs sr ON sr.id=ps.sync_run_id
             WHERE p.id=?""",
-            (paper_id,),
+            (profile_id, profile_id, paper_id),
         ).fetchone()
         if row is None:
             return None
-        assessment = None
-        resolved_profile: str | None = None
-        for candidate in (profile_id, row["run_profile_id"]):
-            if not candidate:
-                continue
-            assessment = _assessment_row(connection, paper_id, str(candidate))
-            if assessment is not None:
-                resolved_profile = str(candidate)
-                break
-        if resolved_profile is None and row["run_profile_id"]:
-            resolved_profile = str(row["run_profile_id"])
+        resolved_profile = profile_id or row["run_profile_id"]
+        assessment = (
+            _assessment_row(connection, paper_id, resolved_profile) if resolved_profile else None
+        )
         human = _review_row(connection, paper_id, resolved_profile)
         if human is None:
             human = str(row["human_decision"] or "undecided")
@@ -359,7 +354,7 @@ def screening_state_label(state: ScreeningState) -> str:
         case ScreeningBasisKind.TITLE_ONLY:
             return "标题初判"
         case ScreeningBasisKind.TITLE_AND_ABSTRACT:
-            return "完整判断"
+            return "题名与摘要初筛"
         case ScreeningBasisKind.DETERMINISTIC_RULE:
             return "非研究内容判断"
         case _:

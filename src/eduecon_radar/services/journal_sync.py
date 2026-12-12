@@ -20,13 +20,15 @@ import logging
 from dataclasses import dataclass, field
 from datetime import date
 
-from eduecon_radar.db import Database, utcnow
+from eduecon_radar.db import Database, find_paper, utcnow
 from eduecon_radar.schemas import PaperMetadata
-from eduecon_radar.services.crossref import CrossrefClient
-from eduecon_radar.services.deduplication import normalize_doi, normalize_title
+from eduecon_radar.services.crossref import (
+    CrossrefClient,
+    canonical_paper_key,
+    supplement_duplicate,
+)
 from eduecon_radar.services.journal_registry import RegistryJournal, normalize_journal_name
-from eduecon_radar.services.migrations import overnight_schema_ready, product_safety_schema_ready
-from eduecon_radar.services.paper_lifecycle import paper_is_tombstoned
+from eduecon_radar.services.migrations import overnight_schema_ready
 
 LOGGER = logging.getLogger(__name__)
 
@@ -120,8 +122,7 @@ class JournalSyncService:
             )
             results.append(result)
             journal_id = self.database.upsert_journal(journal.as_journal_config())
-            candidates: list[PaperMetadata] = []
-            journal_seen: set[str] = set()
+            candidates: dict[str, PaperMetadata] = {}
             duplicate_keys: list[str] = []
             for issn in journal.issns:
                 remaining = per_journal_limit - len(candidates) if per_journal_limit else None
@@ -152,9 +153,8 @@ class JournalSyncService:
                         fetch_stats.get("raw_candidate_count") or 0
                     )
                     result.normalized_count += len(fetched)
-                    result.stopped_reason = str(
-                        fetch_stats.get("stopped_reason") or result.stopped_reason
-                    )
+                    if fetch_stats.get("error_summary") or not result.query_errors:
+                        result.stopped_reason = fetch_stats.get("stopped_reason")
                 for paper in fetched:
                     if not _record_matches_journal(paper, journal, queried_issn=issn):
                         result.rejected += 1
@@ -163,27 +163,26 @@ class JournalSyncService:
                         )
                         continue
                     key = _paper_key(paper)
-                    if key in journal_seen or key in globally_seen:
+                    if not key.startswith("doi:"):
+                        key = f"{journal_id}:{key}"
+                    if key in globally_seen:
                         result.duplicates += 1
                         duplicate_keys.append(key)
+                        if key in candidates:
+                            supplement_duplicate(candidates[key], paper)
                         continue
-                    journal_seen.add(key)
                     globally_seen[key] = None
                     _record_journal_match(paper, journal, issn)
-                    if product_safety_schema_ready(
-                        self.database
-                    ) and paper_is_tombstoned(self.database, paper, journal_id):
-                        result.ignored += 1
-                        continue
-                    candidates.append(paper)
+                    candidates[key] = paper
                     if per_journal_limit is not None and len(candidates) >= per_journal_limit:
                         break
-            for paper in candidates:
-                existing_id, existing_updated_at = _existing_paper_state(
-                    self.database, paper, journal_id
-                )
+            for key, paper in candidates.items():
                 try:
-                    paper_id, inserted = self.database.upsert_paper(paper, journal_id)
+                    stored = self.database.store_paper(paper, journal_id, respect_removals=True)
+                    if stored is None:
+                        result.ignored += 1
+                        continue
+                    paper_id, status = stored
                 except Exception as exc:
                     result.rejected += 1
                     result.query_errors.append(
@@ -192,30 +191,24 @@ class JournalSyncService:
                     continue
                 result.paper_ids.append(paper_id)
                 result.matched_paper_ids.append(paper_id)
-                globally_seen[_paper_key(paper)] = paper_id
-                if inserted:
+                globally_seen[key] = paper_id
+                if status == "inserted":
                     result.inserted += 1
                     result.inserted_paper_ids.append(paper_id)
+                elif status == "updated":
+                    result.updated += 1
+                    result.updated_paper_ids.append(paper_id)
                 else:
-                    with self.database.connect() as connection:
-                        current = connection.execute(
-                            "SELECT updated_at FROM papers WHERE id=?", (paper_id,)
-                        ).fetchone()
-                    current_updated_at = current["updated_at"] if current else None
-                    if (
-                        existing_id == paper_id
-                        and existing_updated_at == current_updated_at
-                    ):
-                        result.unchanged += 1
-                        result.unchanged_paper_ids.append(paper_id)
-                    else:
-                        result.updated += 1
-                        result.updated_paper_ids.append(paper_id)
+                    result.unchanged += 1
+                    result.unchanged_paper_ids.append(paper_id)
                 if paper.abstract:
                     result.with_abstract += 1
-                    _record_initial_abstract_provenance(self.database, paper_id, paper)
+                    if status != "conflict":
+                        _record_initial_abstract_provenance(self.database, paper_id, paper)
                 else:
                     result.missing_abstract += 1
+                if status == "conflict":
+                    LOGGER.warning("Preserved conflicting historical DOI for paper %s", paper_id)
             result.duplicate_paper_ids = [
                 paper_id
                 for key in duplicate_keys
@@ -223,6 +216,8 @@ class JournalSyncService:
             ]
             result.paper_ids = list(dict.fromkeys(result.paper_ids))
             result.matched_paper_ids = list(dict.fromkeys(result.matched_paper_ids))
+            if result.query_errors and result.stopped_reason not in {"timeout", "rate_limited"}:
+                result.stopped_reason = "provider_error"
         return tuple(results)
 
     def record(
@@ -263,7 +258,8 @@ class JournalSyncService:
             pages += result.pages_requested
             raw_candidates += result.raw_candidate_count
             normalized += result.normalized_count
-            stopped_reason = result.stopped_reason or stopped_reason
+            if result.query_errors or not query_errors:
+                stopped_reason = result.stopped_reason or stopped_reason
         overall = (
             "failed"
             if not results
@@ -412,7 +408,11 @@ def _record_initial_abstract_provenance(
         if not row or row["abstract"] != paper.abstract:
             return
         metadata = json.loads(row["source_metadata_json"] or "{}")
-        if metadata.get("abstract_source") == "manual":
+        digest = hashlib.sha256(paper.abstract.encode("utf-8")).hexdigest()
+        previous = metadata.get("abstract_provenance")
+        if metadata.get("abstract_source") == "manual" or (
+            isinstance(previous, dict) and previous.get("content_sha256") == digest
+        ):
             return
         metadata["abstract_source"] = "crossref_initial_metadata"
         metadata["abstract_provenance"] = {
@@ -422,18 +422,19 @@ def _record_initial_abstract_provenance(
             "matched_doi": paper.doi,
             "matched_title": paper.title,
             "confidence": 1.0,
-            "content_sha256": hashlib.sha256(paper.abstract.encode("utf-8")).hexdigest(),
+            "content_sha256": digest,
             "recorded_at": utcnow(),
         }
         connection.execute(
-            "UPDATE papers SET source_metadata_json=? WHERE id=?",
-            (json.dumps(metadata, ensure_ascii=False), paper_id),
+            """UPDATE papers SET source_metadata_json=?
+               WHERE id=? AND abstract=? AND source_metadata_json=?""",
+            (json.dumps(metadata, ensure_ascii=False), paper_id, paper.abstract,
+             row["source_metadata_json"]),
         )
 
 
 def _paper_key(paper: PaperMetadata) -> str:
-    doi = normalize_doi(paper.doi)
-    return f"doi:{doi}" if doi else f"title:{normalize_title(paper.title)}"
+    return canonical_paper_key(paper)
 
 
 def _existing_paper_state(
@@ -441,27 +442,9 @@ def _existing_paper_state(
     paper: PaperMetadata,
     journal_id: int,
 ) -> tuple[int | None, str | None]:
-    doi = normalize_doi(paper.doi)
     with database.connect() as connection:
-        if doi:
-            row = connection.execute(
-                "SELECT id,updated_at FROM papers WHERE doi=?", (doi,)
-            ).fetchone()
-            if row:
-                return int(row["id"]), row["updated_at"]
-        rows = connection.execute(
-            "SELECT id,title,authors_json,updated_at FROM papers WHERE journal_id=?",
-            (journal_id,),
-        ).fetchall()
-    first_author = normalize_title(paper.authors[0]) if paper.authors else ""
-    for row in rows:
-        authors = json.loads(row["authors_json"] or "[]")
-        existing_author = normalize_title(authors[0]) if authors else ""
-        if normalize_title(row["title"]) == normalize_title(paper.title) and (
-            not first_author or first_author == existing_author
-        ):
-            return int(row["id"]), row["updated_at"]
-    return None, None
+        row = find_paper(connection, paper, journal_id)
+        return (int(row["id"]), row["updated_at"]) if row else (None, None)
 
 
 def _safe_normalize_issn(value: str) -> str | None:

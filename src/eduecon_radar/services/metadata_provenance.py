@@ -6,6 +6,7 @@ import re
 import sqlite3
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
@@ -47,11 +48,19 @@ class MergeDecision:
 
 
 def load_source_priorities(path: Path | None = None) -> tuple[str, dict[str, int]]:
-    payload = yaml.safe_load(
-        path.read_text(encoding="utf-8")
-        if path is not None
-        else read_text("config/metadata_sources.yaml")
-    )
+    if path is not None:
+        return _parse_priorities(path.read_text(encoding="utf-8"))
+    version, priorities = _bundled_priorities()
+    return version, priorities.copy()
+
+
+@lru_cache(maxsize=1)
+def _bundled_priorities() -> tuple[str, dict[str, int]]:
+    return _parse_priorities(read_text("config/metadata_sources.yaml"))
+
+
+def _parse_priorities(source: str) -> tuple[str, dict[str, int]]:
+    payload = yaml.safe_load(source)
     return str(payload["version"]), {
         str(name): int(details["priority"])
         for name, details in payload["sources"].items()
@@ -223,12 +232,18 @@ def record_provenance(
             (paper_id, field_name),
         )
     now = datetime.now(UTC).isoformat()
+    # A source may correct a field and later revert to its first value.
+    # Its earlier observation is unique in this ledger. Reactivate it so
+    # the current field never loses its source and priority on A → B → A.
     connection.execute(
-        """INSERT OR IGNORE INTO paper_metadata_provenance
+        """INSERT INTO paper_metadata_provenance
         (paper_id,field_name,active_value_hash,source_name,source_record_id,
          source_priority,source_observed_at,fetched_at,is_current,quality_flags_json,
          decision,replacement_reason,previous_provenance_id,created_at)
-        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+        ON CONFLICT DO UPDATE SET is_current=1, source_priority=excluded.source_priority,
+                      fetched_at=excluded.fetched_at
+        WHERE excluded.is_current=1""",
         (
             paper_id,
             field_name,

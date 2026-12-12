@@ -33,14 +33,6 @@ def _force_include() -> dict[str, str]:
     return dict(wheel.get("wheel", {}).get("force-include", {}))
 
 
-def _covered(relative: str, entries: dict[str, str]) -> str | None:
-    """Return the force-include entry that ships ``relative``, if any."""
-    for source, target in entries.items():
-        if relative == source or relative.startswith(f"{source.rstrip('/')}/"):
-            return f"{source} -> {target}"
-    return None
-
-
 def _runtime_files() -> list[str]:
     found: list[str] = []
     for name in RUNTIME_FILES:
@@ -70,11 +62,11 @@ def main(argv: list[str] | None = None) -> int:
     args = argv if argv is not None else sys.argv[1:]
     entries = _force_include()
     files = _runtime_files()
-    missing = [item for item in files if _covered(item, entries) is None]
+    missing = [item for item in files if entries.get(item) != f"eduecon_radar/resources/{item}"]
     stale = [
         source
         for source in entries
-        if not (ROOT / source).exists()
+        if not (ROOT / source).is_file() or (ROOT / source).is_symlink()
     ]
     report = {
         "runtime_files": len(files),
@@ -90,7 +82,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"unpackaged runtime files: {len(missing)}")
         for item in missing:
             print(f"  ! {item}")
-        print(f"declared but absent on disk: {len(stale)}")
+        print(f"missing or unsafe file: {len(stale)}")
         for item in stale:
             print(f"  ! {item}")
     return 1 if missing or stale else 0

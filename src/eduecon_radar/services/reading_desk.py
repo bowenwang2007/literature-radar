@@ -6,8 +6,10 @@ import json
 import re
 import sqlite3
 from contextlib import closing, contextmanager
-from datetime import date, timedelta
+from datetime import UTC, date, datetime, timedelta
 from uuid import uuid4
+
+from eduecon_radar.services.doi import canonicalize_doi
 
 
 class ReadingDesk:
@@ -48,32 +50,79 @@ class ReadingDesk:
     def watch(self, profile):
         return self.get("watch/" + profile, {})
 
-    def save_watch(self, profile, keys, topics, automatic, today):
+    def save_watch(self, profile, keys, topics, automatic, today, *, analyze=False):
         old = self.watch(profile)
         if set(old.get("journals", [])) != set(keys):
             old = {"series": uuid4().hex, "start": (today - timedelta(days=29)).isoformat()}
-        self.put("watch/" + profile, dict(old, journals=keys, topics=topics, automatic=automatic))
+        self.put(
+            "watch/" + profile,
+            dict(old, journals=keys, topics=topics, automatic=automatic, analyze=bool(analyze)),
+        )
 
-    def shelf(self, profile):
+    def _identities(self, table, profile):
         if not self.path.exists():
             return {}
         with closing(sqlite3.connect(self.path, timeout=15)) as conn:
             if not conn.execute(
-                "SELECT 1 FROM sqlite_master WHERE name='shelf' AND type='table'"
+                "SELECT 1 FROM sqlite_master WHERE name=? AND type='table'", (table,)
             ).fetchone():
                 return {}
             return dict(
                 conn.execute(
-                    "SELECT paper,identity FROM shelf WHERE profile=? "
+                    f"SELECT paper,identity FROM {table} WHERE profile=? "
                     "ORDER BY added DESC,paper DESC",
                     (profile,),
                 )
             )
 
+    def opened(self, profile):
+        return self._identities("opened", profile)
+
+    def awaiting(self, profile):
+        return self._identities("awaiting", profile)
+
+    @staticmethod
+    def _observe_abstract(conn, profile, paper):
+        if "abstract" not in paper:
+            return
+        conn.execute("""CREATE TABLE IF NOT EXISTS awaiting (
+            profile TEXT, paper INTEGER, identity TEXT, added TEXT DEFAULT CURRENT_TIMESTAMP,
+            PRIMARY KEY(profile,paper))""")
+        key = (profile, int(paper["id"]))
+        if str(paper.get("abstract") or "").strip():
+            conn.execute("DELETE FROM awaiting WHERE profile=? AND paper=?", key)
+        else:
+            conn.execute(
+                "INSERT OR REPLACE INTO awaiting(profile,paper,identity) VALUES(?,?,?)",
+                (*key, identity(paper)),
+            )
+
+    def mark_opened(self, profile, paper):
+        """Browsing is distinct from bookmarks and explicit decisions."""
+        with self.writer() as conn:
+            self._observe_abstract(conn, profile, paper)
+            conn.execute(
+                "INSERT OR REPLACE INTO preferences VALUES(?,?)",
+                ("last_read/" + profile, json.dumps(datetime.now(UTC).isoformat())),
+            )
+            conn.execute("""CREATE TABLE IF NOT EXISTS opened (
+                profile TEXT, paper INTEGER, identity TEXT, added TEXT DEFAULT CURRENT_TIMESTAMP,
+                PRIMARY KEY(profile,paper))""")
+            conn.execute(
+                "INSERT INTO opened(profile,paper,identity) VALUES(?,?,?) "
+                "ON CONFLICT(profile,paper) DO UPDATE SET identity=excluded.identity, "
+                "added=CURRENT_TIMESTAMP WHERE identity!=excluded.identity",
+                (profile, int(paper["id"]), identity(paper)),
+            )
+
+    def shelf(self, profile):
+        return self._identities("shelf", profile)
+
     def bookmark(self, profile, paper, enabled):
         with self.writer() as conn:
             key = (profile, int(paper["id"]))
             if enabled:
+                self._observe_abstract(conn, profile, paper)
                 conn.execute(
                     "INSERT OR REPLACE INTO shelf(profile,paper,identity) VALUES(?,?,?)",
                     (*key, identity(paper)),
@@ -84,6 +133,18 @@ class ReadingDesk:
 
 def identity(paper):
     return str(paper.get("doi") or paper["title"]).strip().casefold()
+
+
+def matches_identity(stored, paper):
+    """Compare only within the same paper ID. A title may predate DOI enrichment."""
+    if not stored:
+        return False
+    if stored == identity(paper):
+        return True
+    return bool(
+        paper.get("doi") and stored == str(paper.get("title") or "").strip().casefold()
+        and not canonicalize_doi(stored)
+    )
 
 
 def parse_topics(value):
@@ -122,18 +183,26 @@ def tracking_window(database, queue, profile, watch, today):
         selector = "j.profile=? AND json_extract(j.request,'$.series')=?"
         args = (profile, watch["series"])
         latest = conn.execute(
-            f"SELECT j.id,j.phase,j.run_id,json_extract(j.request,'$.until') until "
-            f"FROM jobs j WHERE {selector} ORDER BY j.id DESC LIMIT 1",
+            "SELECT j.id,j.phase,j.run_id,j.progress,sr.status,"
+            "json_extract(j.request,'$.until') until FROM jobs j "
+            "LEFT JOIN library.sync_runs sr ON sr.id=j.run_id AND sr.profile_id=j.profile "
+            f"AND sr.started_at=j.started WHERE {selector} ORDER BY j.id DESC LIMIT 1",
             args,
         ).fetchone()
         row = conn.execute(
-            "SELECT sr.query_end_date FROM jobs j JOIN library.sync_runs sr ON sr.id=j.run_id "
+            "SELECT MAX(sr.query_end_date), "
+            "MAX(CASE WHEN json_extract(j.request,'$.since')<=date(sr.query_end_date,'-29 days') "
+            "THEN sr.query_end_date END) FROM jobs j JOIN library.sync_runs sr ON sr.id=j.run_id "
             f"WHERE {selector} AND sr.profile_id=j.profile AND sr.started_at=j.started "
-            "AND sr.status='success' ORDER BY j.id DESC LIMIT 1",
+            "AND sr.status='success'",
             args,
         ).fetchone()
-    frontier = date.fromisoformat(row[0]) if row else None
-    since = max(start, frontier - timedelta(days=6)) if frontier else start
+    frontier = date.fromisoformat(row[0]) if row[0] else None
+    # Once a week widen the ordinary seven-day overlap to catch late deposits.
+    # After a long break also retain the entire unseen interval.
+    last_sweep = date.fromisoformat(row[1]) if row[1] else start
+    overlap = 29 if (today - last_sweep).days >= 7 else 6
+    since = max(start, frontier - timedelta(days=overlap)) if frontier else start
     return min(since, today), frontier, latest
 
 
@@ -142,13 +211,18 @@ def update_watch(
 ):
     since, frontier, latest = window or tracking_window(database, queue, profile, watch, today)
     retry_after = 0
+    analyze = bool(watch.get("analyze"))
     if latest:
         same_day = latest["until"] == today.isoformat()
-        if latest["phase"] != "done" or (same_day and (frontier == today or not retry_partial)):
+        if frontier == today or latest["phase"].endswith("fetch") or (
+            same_day and (latest["phase"] not in ("done", "abstracts") or not retry_partial)
+        ):
             return latest["id"]
         retry_after = latest["id"]
+        if same_day:
+            analyze = False
     return queue.submit(
-        profile, journals, since, today, False, series=watch["series"], retry_after=retry_after
+        profile, journals, since, today, analyze, series=watch["series"], retry_after=retry_after
     )
 
 

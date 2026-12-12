@@ -10,7 +10,9 @@ from urllib.parse import quote
 
 import httpx
 
+from eduecon_radar import __version__
 from eduecon_radar.schemas import PaperMetadata
+from eduecon_radar.services.deduplication import fingerprint_paper
 from eduecon_radar.services.doi import canonicalize_doi
 
 TAG_RE = re.compile(r"<[^>]+>")
@@ -81,7 +83,7 @@ def _clean_abstract(value: str | None) -> str | None:
 
 def parse_crossref_item(item: dict[str, Any]) -> PaperMetadata:
     titles = item.get("title") or []
-    title = titles[0] if titles else ""
+    title = titles[0] if isinstance(titles, list) and titles else ""
     authors = []
     for author in item.get("author") or []:
         name = " ".join(part for part in [author.get("given"), author.get("family")] if part)
@@ -109,8 +111,20 @@ def canonical_paper_key(paper: PaperMetadata) -> str:
     doi = canonicalize_doi(paper.doi)
     if doi:
         return f"doi:{doi}"
-    normalized_title = " ".join(paper.title.casefold().split())
-    return f"title:{normalized_title}"
+    issued = paper.issue_date or paper.online_date
+    return "title:" + fingerprint_paper(
+        paper.title, paper.authors[0] if paper.authors else "",
+        issued.year if issued else None, "",
+    )
+
+
+def supplement_duplicate(first: PaperMetadata, duplicate: PaperMetadata) -> None:
+    """Crossref indexes and ISSNs may supply different fields for the same DOI."""
+    if not canonicalize_doi(first.doi):
+        return
+    for field in ("abstract", "online_date", "issue_date", "authors", "volume", "issue", "pages"):
+        if not getattr(first, field) and getattr(duplicate, field):
+            setattr(first, field, getattr(duplicate, field))
 
 
 def _retrieval_activity_date(paper: PaperMetadata) -> date:
@@ -127,9 +141,24 @@ class CrossrefClient:
     def __init__(self, client: httpx.Client | None = None) -> None:
         self.client = client or httpx.Client(
             timeout=httpx.Timeout(30),
-            headers={"User-Agent": "LiteratureRadar/1.0 (metadata research tool)"},
+            headers={"User-Agent": f"LiteratureRadar/{__version__} (metadata research tool)"},
         )
         self.last_fetch_stats: dict[str, object] | None = None
+        self.retry_at = 0.0
+
+    def _get(self, url: str, **kwargs) -> httpx.Response:
+        """Share long provider cooldowns across ISSNs, date indexes and DOI requests."""
+        if self.retry_at > time.time():
+            raise CrossrefRequestError("Crossref requested a later retry")
+        response = self.client.get(url, **kwargs)
+        if response.status_code in {429, 500, 502, 503, 504}:
+            from eduecon_radar.services.resilient_http import parse_retry_after_seconds
+
+            delay = parse_retry_after_seconds(response.headers.get("Retry-After"))
+            if delay is not None and delay > 30:
+                self.retry_at = time.time() + delay
+                _raise_for_status(response)
+        return response
 
     def fetch(
         self,
@@ -193,6 +222,7 @@ class CrossrefClient:
                     paper.source_metadata["eduecon_retrieval_date_bases"] = [date_basis]
                     merged[key] = paper
                 else:
+                    supplement_duplicate(existing, paper)
                     bases = existing.source_metadata.setdefault(
                         "eduecon_retrieval_date_bases", []
                     )
@@ -219,9 +249,9 @@ class CrossrefClient:
         url = f"https://api.crossref.org/journals/{quote(issn, safe='')}/works"
         for attempt in range(3):
             try:
-                response = self.client.get(url, params=params)
+                response = self._get(url, params=params)
                 if response.status_code == 404:
-                    response = self.client.get(
+                    response = self._get(
                         "https://api.crossref.org/works",
                         params={**params, "filter": f"issn:{issn},{params['filter']}"},
                     )
@@ -229,8 +259,6 @@ class CrossrefClient:
                     _raise_for_status(response)
                     return response
                 delay = parse_retry_after_seconds(response.headers.get("Retry-After"))
-                if delay is not None and delay > 30:
-                    _raise_for_status(response)
             except httpx.TransportError:
                 if attempt == 2:
                     raise
@@ -259,6 +287,8 @@ class CrossrefClient:
         if until is not None:
             date_filter += f",until-{filter_name}:{until.isoformat()}"
         seen_pages = set()
+        expected = None
+        malformed = 0
         while True:
             pages_requested += 1
             try:
@@ -267,7 +297,13 @@ class CrossrefClient:
                     "select": CROSSREF_SELECT_FIELDS,
                 }
                 response = self._get_page(issn, params)
-                message = response.json().get("message", {})
+                try:
+                    payload = response.json()
+                except ValueError as exc:
+                    raise CrossrefRequestError("Crossref returned invalid JSON") from exc
+                message = payload.get("message") if isinstance(payload, dict) else None
+                if not isinstance(message, dict) or not isinstance(message.get("items"), list):
+                    raise CrossrefRequestError("Crossref page was missing its records")
             except (httpx.HTTPStatusError, httpx.TransportError, CrossrefRequestError) as exc:
                 if isinstance(exc, httpx.HTTPStatusError):
                     status = exc.response.status_code
@@ -282,40 +318,45 @@ class CrossrefClient:
                 if not papers:
                     raise
                 break
-            items = message.get("items", [])
+            items = message["items"]
+            total = message.get("total-results")
+            if isinstance(total, int) and expected is None:
+                expected = total
             provider_returned_count += len(items)
-            if len(items) == rows:
-                signature = tuple((item.get("DOI"), str(item.get("title"))) for item in items)
+            if items:
+                signature = tuple(
+                    (str(item.get("DOI")), str(item.get("title")))
+                    for item in items if isinstance(item, dict)
+                )
                 if signature in seen_pages:
                     stopped_reason = "provider_error"
-                    error_summary = "Crossref repeated a full page without advancing"
+                    error_summary = "Crossref repeated a page without advancing"
                     break
                 seen_pages.add(signature)
             for item in items:
                 try:
                     papers.append(parse_crossref_item(item))
-                except ValueError:
+                except (ValueError, TypeError, AttributeError, IndexError, KeyError):
+                    malformed += 1
                     continue
                 if limit and len(papers) >= limit:
                     stopped_reason = "requested_limit_reached"
-                    stats = {
-                        "requested_limit": limit,
-                        "pages_requested": pages_requested,
-                        "provider_returned_count": provider_returned_count,
-                        "raw_candidate_count": len(papers),
-                        "stopped_reason": stopped_reason,
-                        "error_summary": None,
-                    }
-                    return papers, stats
+                    break
+            if limit and len(papers) >= limit:
+                break
             next_cursor = message.get("next-cursor")
-            if (
-                not items
-                or len(items) < rows
-                or not next_cursor
-                or (limit and len(papers) >= limit)
-            ):
+            incomplete = expected is not None and provider_returned_count < expected
+            if not items or not isinstance(next_cursor, str) or not next_cursor:
+                if incomplete or (expected is None and len(items) >= rows):
+                    stopped_reason = "provider_error"
+                    error_summary = "Crossref pagination ended before all results were available"
+                break
+            if len(items) < rows and not incomplete:
                 break
             cursor = next_cursor
+        if malformed and not error_summary:
+            stopped_reason = "provider_error"
+            error_summary = f"Crossref returned {malformed} unreadable records"
         stats = {
             "requested_limit": limit,
             "pages_requested": pages_requested,
@@ -333,7 +374,7 @@ class CrossrefClient:
         normalized = canonicalize_doi(doi)
         if not normalized:
             return None
-        response = self.client.get(
+        response = self._get(
             f"https://api.crossref.org/works/{quote(normalized, safe='')}"
         )
         _raise_for_status(response)

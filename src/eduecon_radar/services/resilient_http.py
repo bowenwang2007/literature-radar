@@ -13,6 +13,8 @@ from urllib.parse import urlsplit
 
 import httpx
 
+from eduecon_radar import __version__
+
 logger = logging.getLogger(__name__)
 
 
@@ -79,7 +81,7 @@ class ResilientHttpClient:
         self,
         client: httpx.Client | None = None,
         *,
-        user_agent: str = "LiteratureRadar/1.0 (contact: local-application)",
+        user_agent: str = f"LiteratureRadar/{__version__} (contact: local-application)",
         timeout: float = 20.0,
         max_retries: int = 2,
         max_response_bytes: int = 2_000_000,

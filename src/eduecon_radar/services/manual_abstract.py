@@ -36,6 +36,7 @@ def save_manual_abstract(
         return {"error": "内容看起来是URL，不是摘要"}
     now = utcnow()
     with database.connect() as connection:
+        connection.execute("BEGIN IMMEDIATE")
         row = connection.execute(
             "SELECT abstract,source_metadata_json FROM papers WHERE id=?", (paper_id,)
         ).fetchone()

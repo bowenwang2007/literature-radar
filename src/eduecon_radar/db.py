@@ -9,9 +9,9 @@ from pathlib import Path
 
 from eduecon_radar.schemas import JournalConfig, PaperMetadata
 from eduecon_radar.services.deduplication import fingerprint_paper, normalize_doi, normalize_title
+from eduecon_radar.services.doi import source_doi_conflict
 from eduecon_radar.services.metadata_provenance import (
     PROVENANCE_FIELDS,
-    current_source_priority,
     deep_merge_metadata,
     load_source_priorities,
     merge_field,
@@ -74,6 +74,98 @@ def utcnow() -> str:
     return datetime.now(UTC).isoformat()
 
 
+def paper_fingerprint(paper: PaperMetadata, journal_id: int) -> str:
+    issued = paper.issue_date or paper.online_date
+    return fingerprint_paper(
+        paper.title, paper.authors[0] if paper.authors else "",
+        issued.year if issued else None, str(journal_id),
+    )
+
+
+def find_paper(
+    connection: sqlite3.Connection, paper: PaperMetadata, journal_id: int
+) -> sqlite3.Row | None:
+    """An exact DOI wins. Only use bibliographic fallback if one DOI is missing."""
+    doi = normalize_doi(paper.doi)
+    if doi:
+        match = connection.execute("SELECT * FROM papers WHERE doi=?", (doi,)).fetchone()
+        if match:
+            return match
+    fingerprint = paper_fingerprint(paper, journal_id)
+    if doi:
+        match = connection.execute(
+            "SELECT * FROM papers WHERE fingerprint=? AND doi IS NULL", (fingerprint,)
+        ).fetchone()
+        if match:
+            return match
+    else:
+        # Same-year editorials can have the same bibliographic fingerprint and
+        # several distinct DOIs. An observation without a DOI cannot choose one.
+        matches = connection.execute(
+            "SELECT * FROM papers WHERE fingerprint=? OR fingerprint GLOB ? LIMIT 2",
+            (fingerprint, fingerprint + ":*"),
+        ).fetchall()
+        if len(matches) > 1:
+            raise ValueError("缺少 DOI，同名论文无法唯一识别")
+        if matches:
+            return matches[0]
+
+    # Online-first to issue assignment may move a paper across calendar years.
+    # Require an author and an unambiguous match. Almost all incoming items
+    # have a DOI, so keep the fallback confined to the small no-DOI subset.
+    author = normalize_title(paper.authors[0]) if paper.authors else ""
+    if not author:
+        return None
+    title = normalize_title(paper.title)
+    candidates = connection.execute(
+        "SELECT id,title,authors_json,issue_date FROM papers WHERE journal_id=?"
+        + (" AND doi IS NULL" if doi else ""),
+        (journal_id,),
+    )
+    match_id = None
+    for candidate in candidates:
+        if normalize_title(candidate["title"]) != title:
+            continue
+        authors = json.loads(candidate["authors_json"])
+        if not authors or normalize_title(authors[0]) != author:
+            continue
+        if paper.issue_date and candidate["issue_date"]:
+            continue
+        if match_id is not None:
+            raise ValueError("同名论文的在线发表记录无法唯一识别")
+        match_id = candidate["id"]
+    if match_id is None:
+        return None
+    return connection.execute("SELECT * FROM papers WHERE id=?", (match_id,)).fetchone()
+
+
+def _unique_fingerprint(
+    connection: sqlite3.Connection, fingerprint: str, doi: str | None, paper_id: int = 0
+) -> str:
+    # Legacy databases require a unique fingerprint. Retain both legitimate
+    # records without changing the schema or changing their IDs on rediscovery.
+    if doi and connection.execute(
+        "SELECT 1 FROM papers WHERE fingerprint=? AND id<>?", (fingerprint, paper_id)
+    ).fetchone():
+        return f"{fingerprint}:{doi}"
+    return fingerprint
+
+
+def tombstone_matches(
+    connection: sqlite3.Connection, doi: str | None, fingerprint: str
+) -> bool:
+    restored = any(
+        row[1] == "restored_at" for row in connection.execute("PRAGMA table_info(paper_tombstones)")
+    )
+    return connection.execute(
+        """SELECT 1 FROM paper_tombstones
+        WHERE (doi=? OR ((? IS NULL OR doi IS NULL) AND
+               (fingerprint=? OR fingerprint GLOB ?)))"""
+        + (" AND restored_at IS NULL" if restored else "") + " LIMIT 1",
+        (doi, doi, fingerprint, fingerprint + ":*"),
+    ).fetchone() is not None
+
+
 class Database:
     def __init__(self, path: Path | str) -> None:
         self.path = Path(path)
@@ -127,44 +219,33 @@ class Database:
             return int(row["id"])
 
     def upsert_paper(self, paper: PaperMetadata, journal_id: int) -> tuple[int, bool]:
+        stored = self.store_paper(paper, journal_id)
+        assert stored is not None
+        return stored[0], stored[1] == "inserted"
+
+    def store_paper(
+        self, paper: PaperMetadata, journal_id: int, *, respect_removals: bool = False
+    ) -> tuple[int, str] | None:
+        """Resolve identity, apply updates and report the result in one transaction."""
         now = utcnow()
         doi = normalize_doi(paper.doi)
-        year = (
-            (paper.issue_date or paper.online_date).year
-            if (paper.issue_date or paper.online_date)
-            else None
-        )
-        fingerprint = fingerprint_paper(
-            paper.title, paper.authors[0] if paper.authors else "", year, str(journal_id)
-        )
+        raw_doi = normalize_doi(paper.source_metadata.get("DOI"))
+        if raw_doi and doi and raw_doi != doi:
+            raise ValueError("题录 DOI 与来源 DOI 不一致")
+        if raw_doi and not doi:
+            doi = raw_doi
+            paper = paper.model_copy(update={"doi": doi})
+        fingerprint = paper_fingerprint(paper, journal_id)
         with self.connect() as connection:
-            existing = (
-                connection.execute("SELECT * FROM papers WHERE doi=?", (doi,)).fetchone()
-                if doi
-                else None
-            )
+            connection.execute("BEGIN IMMEDIATE")
+            archives = connection.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='paper_tombstones'"
+            ).fetchone()
+            if archives and respect_removals and tombstone_matches(connection, doi, fingerprint):
+                return None
+            existing = find_paper(connection, paper, journal_id)
             if existing is None:
-                existing = connection.execute(
-                    "SELECT * FROM papers WHERE fingerprint=?", (fingerprint,)
-                ).fetchone()
-            if existing is None:
-                # A year can change between online-first and issue assignment. This conservative
-                # exact-title check avoids a duplicate without fuzzy-merging unrelated records.
-                candidates = connection.execute(
-                    "SELECT id,title,authors_json FROM papers WHERE journal_id=?",
-                    (journal_id,),
-                ).fetchall()
-                first_author = normalize_title(paper.authors[0]) if paper.authors else ""
-                for candidate in candidates:
-                    authors = json.loads(candidate["authors_json"])
-                    old_author = normalize_title(authors[0]) if authors else ""
-                    if normalize_title(candidate["title"]) == normalize_title(paper.title) and (
-                        not first_author or first_author == old_author
-                    ):
-                        existing = connection.execute(
-                            "SELECT * FROM papers WHERE id=?", (int(candidate["id"]),)
-                        ).fetchone()
-                        break
+                fingerprint = _unique_fingerprint(connection, fingerprint, doi)
             values = (
                 doi,
                 fingerprint,
@@ -187,6 +268,12 @@ class Database:
             )
             if existing:
                 paper_id = int(existing["id"])
+                existing_metadata = json.loads(existing["source_metadata_json"] or "{}")
+                if source_doi_conflict(existing["doi"], existing_metadata):
+                    # An older importer sometimes merged same-title records.
+                    # Never silently "fix" their links, sources or translations
+                    # until the two source records have been reconciled.
+                    return paper_id, "conflict"
                 _, priorities = load_source_priorities()
                 source_name, source_record_id = source_identity(paper.source_metadata)
                 incoming_priority = priorities.get(source_name, 0)
@@ -210,22 +297,22 @@ class Database:
                 has_provenance = provenance_schema_ready(connection)
                 decisions = {}
                 merged = {}
+                priorities_by_field = dict(connection.execute(
+                    "SELECT field_name,source_priority FROM paper_metadata_provenance "
+                    "WHERE paper_id=? AND is_current=1 ORDER BY id", (paper_id,)
+                )) if has_provenance else {}
+                if existing_metadata.get("abstract_source") == "manual":
+                    priorities_by_field["abstract"] = priorities["manual"]
                 for field_name in PROVENANCE_FIELDS:
-                    priority = (
-                        current_source_priority(connection, paper_id, field_name)
-                        if has_provenance
-                        else 0
-                    )
                     decision = merge_field(
                         field_name,
                         existing[field_name],
                         incoming[field_name],
-                        current_priority=priority,
+                        current_priority=priorities_by_field.get(field_name, 0),
                         incoming_priority=incoming_priority,
                     )
                     decisions[field_name] = decision
                     merged[field_name] = decision.value
-                existing_metadata = json.loads(existing["source_metadata_json"] or "{}")
                 merged_metadata = deep_merge_metadata(
                     existing_metadata, paper.source_metadata
                 )
@@ -286,6 +373,9 @@ class Database:
                     merged_authors[0] if merged_authors else "",
                     merged_year_value,
                     str(journal_id),
+                )
+                merged_fingerprint = _unique_fingerprint(
+                    connection, merged_fingerprint, merged["doi"], paper_id
                 )
                 content_changed = (
                     merged_fingerprint != existing["fingerprint"]
@@ -348,14 +438,25 @@ class Database:
                             quality_flags=decision.quality_flags,
                             is_current=decision.changed,
                         )
-                return paper_id, False
+                return paper_id, "updated" if content_changed else "unchanged"
+            # Legacy tables use INTEGER PRIMARY KEY and may recycle a removed
+            # ID. Sync histories keep numeric IDs even after removal. The
+            # archive retains each original ID, including restored tombstones.
+            next_id = None
+            if archives:
+                next_id = connection.execute(
+                    """SELECT 1 + max(
+                         coalesce((SELECT max(id) FROM papers), 0),
+                         coalesce(max(json_extract(archived_json, '$.paper.id')), 0)
+                    ) FROM paper_tombstones"""
+                ).fetchone()[0]
             cursor = connection.execute(
                 """INSERT INTO papers
-                (doi,fingerprint,title,abstract,authors_json,journal_id,publisher,article_type,
+                (id,doi,fingerprint,title,abstract,authors_json,journal_id,publisher,article_type,
                 online_date,issue_date,volume,issue,pages,source_url,open_access_url,keywords_json,
                 jel_codes_json,source_metadata_json,first_seen_at,last_seen_at,created_at,updated_at)
-                VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-                (*values, now, now, now, now),
+                VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (next_id, *values, now, now, now, now),
             )
             paper_id = int(cursor.lastrowid)
             connection.execute(
@@ -404,7 +505,7 @@ class Database:
                             reason="initial_insert",
                             is_current=True,
                         )
-            return paper_id, True
+            return paper_id, "inserted"
 
     def start_sync_run(self) -> int:
         with self.connect() as connection:

@@ -6,6 +6,7 @@ import csv
 import io
 import json
 import re
+from contextlib import nullcontext
 from dataclasses import dataclass, replace
 from datetime import date
 from html import escape
@@ -15,9 +16,8 @@ import streamlit as st
 from eduecon_radar.db import Database
 from eduecon_radar.services import profile_store
 from eduecon_radar.services.local_pipeline import (
+    export_abstracts,
     library_processing_run,
-    reprocess_library_paper,
-    rescreen_paper,
     save_human_decisions,
 )
 from eduecon_radar.services.paper_lifecycle import (
@@ -32,8 +32,16 @@ from eduecon_radar.services.paper_lifecycle_state import (
     usable_translation_sql,
 )
 from eduecon_radar.services.profile_registry import DEFAULT_PROFILE_ID
-from eduecon_radar.services.reading_desk import ReadingDesk, identity, matching_topics, to_ris
+from eduecon_radar.services.reading_desk import (
+    ReadingDesk,
+    identity,
+    matches_identity,
+    matching_topics,
+    to_ris,
+)
+from eduecon_radar.services.search_queue import SearchQueue
 from eduecon_radar.services.source_traceability import (
+    attach_source_metadata,
     build_doi_url,
     resolve_paper_access,
 )
@@ -45,6 +53,7 @@ from eduecon_radar.services.ui_labels import (
     zh_auto_decision,
     zh_human_decision,
     zh_status,
+    zh_stop_reason,
 )
 from eduecon_radar.ui.theme import (
     render_empty_state,
@@ -53,6 +62,7 @@ from eduecon_radar.ui.theme import (
 )
 
 PAGE_SIZE = 20
+SOURCE_WARNING = "来源 DOI 与库中记录不一致。已暂停自动补全，请在引用前核对题名和 DOI。"
 #: Export ranges, phrased as the question a researcher asks ("what goes in the
 #: file?") rather than as an internal filter name.  The stored keys are also the
 #: API used by the lifecycle tests, so they stay stable.
@@ -70,19 +80,19 @@ LIBRARY_EXPORT_PRESETS = ("简洁版", "阅读版", "研究版")
 EXPORT_CHOICES: tuple[tuple[str, str, str, str], ...] = (
     (
         "阅读清单",
-        "人工相关",
+        "当前筛选结果",
         "简洁版",
         "只看记录：标题、作者、期刊、年份、DOI。适合自己快速核对读了什么。",
     ),
     (
         "研究数据库",
-        "论文库全部",
+        "当前筛选结果",
         "研究版",
         "完整字段：中英文摘要、自动判断、判断类型、人工决定与个人备注。适合长期归档与分析。",
     ),
     (
         "导师分享版",
-        "人工相关",
+        "当前筛选结果",
         "阅读版",
         "只含有依据的内容：原始字段、正式翻译与摘要，不含 AI 判断和个人工作信息。",
     ),
@@ -132,6 +142,17 @@ class LibraryScope:
             return "ps.classification_json"
         # Canonical first, historical run snapshot second.
         return "COALESCE(pa.classification_json, ps.classification_json)"
+
+    @property
+    def current_decision(self) -> str:
+        decision = f"json_extract({self.classification_column},'$.decision')"
+        if not self.uses_profile:
+            return decision
+        return (
+            "CASE WHEN pa.input_fingerprint IS NULL OR applicable("
+            "pa.profile_id,pa.prompt_version,p.title,p.abstract,pa.input_fingerprint,"
+            f"pa.screening_basis) THEN {decision} END"
+        )
 
     @property
     def human_decision_column(self) -> str:
@@ -235,7 +256,7 @@ def _library_predicates(
         values.append(human_decision_from_zh(decision))
     if auto_decision != "全部" and has_status:
         conditions.append(
-            f"json_extract({active.classification_column}, '$.decision')=?"
+            f"{active.current_decision}=?"
         )
         values.append(
             next(
@@ -250,11 +271,17 @@ def _library_predicates(
     if year != "全部":
         conditions.append("substr(COALESCE(p.issue_date,p.online_date),1,4)=?")
         values.append(year)
-    if search:
-        like = f"%{search.strip()}%"
+    if search and search.strip():
+        from eduecon_radar.services.doi import canonicalize_doi
+
+        term = canonicalize_doi(search) or search.strip()
+        like = "%" + term.replace("!", "!!").replace("%", "!%").replace("_", "!_") + "%"
         title_sql = usable_translation_sql("title")
-        conditions.append(f"(p.title LIKE ? OR p.doi LIKE ? OR {title_sql} LIKE ?)")
-        values.extend([like, like, like])
+        fields = ["p.title", "p.doi", title_sql, "p.authors_json"]
+        if active.uses_profile and has_status:
+            fields.append(active.human_note_column)
+        conditions.append("(" + " OR ".join(f"{f} LIKE ? ESCAPE '!'" for f in fields) + ")")
+        values.extend([like] * len(fields))
     return conditions, values
 
 
@@ -353,12 +380,13 @@ def _library_papers(
         ORDER BY p.id DESC {pagination}
     """
     with database.connect() as connection:
+        _register_assessment_check(connection)
         rows = connection.execute(sql, [*active.join_values(), *values]).fetchall()
     papers = []
     for row in rows:
         item = dict(row)
         metadata = json.loads(item.pop("source_metadata_json") or "{}")
-        item["source_metadata"] = metadata
+        attach_source_metadata(item, metadata)
         item["authors"] = json.loads(item.pop("authors_json") or "[]")
         item["abstract_source"] = metadata.get("abstract_source")
         item["profile_id"] = active.profile_id
@@ -375,71 +403,148 @@ def _library_papers(
     return papers
 
 
-def radar_page(database, scope, section, topics, size, today):
-    """Rank only unread records, loading full paper details just for visible cards."""
+def _register_assessment_check(connection):
+    connection.create_function(
+        "applicable", 6, profile_store.assessment_is_applicable, deterministic=True
+    )
+
+
+def reading_interests(database, scope, topics, signals, shelf):
+    """Use only positive decisions and saved titles from this direction."""
+    from eduecon_radar.services.interests import InterestMatcher
+
+    examples = []
+    if scope.uses_profile:
+        with database.connect() as conn:
+            rows = conn.execute(
+                """SELECT p.id,p.title,p.doi,r.human_decision FROM papers p
+                   LEFT JOIN paper_profile_reviews r ON r.paper_id=p.id AND r.profile_id=?
+                   WHERE r.human_decision='related' OR
+                       p.id IN (SELECT value FROM json_each(?))
+                   ORDER BY r.updated_at DESC,p.id DESC""",
+                (scope.profile_id, json.dumps(list(shelf))),
+            )
+            saved, liked = [], []
+            for row in rows:
+                if row["human_decision"] == "irrelevant":
+                    continue
+                if matches_identity(shelf.get(row["id"]), dict(row)):
+                    saved.append(row["title"])
+                elif row["human_decision"] == "related":
+                    liked.append(row["title"])
+            examples = saved[:6] + liked[:6]
+    return InterestMatcher(topics, signals=signals, examples=examples)
+
+
+def radar_page(database, scope, section, topics, size, today, *, signals=(), since=None):
+    """Keep arrival, publication, reading and evidence changes separate."""
+    desk = ReadingDesk(database)
+    pid = scope.profile_id
+    opened, waiting, shelf = desk.opened(pid), desk.awaiting(pid), desk.shelf(pid)
+    revisit = section == "兴趣回看"
+    prioritize = section == "优先阅读"
+    matcher = reading_interests(database, scope, topics, signals, shelf)
     join, _ = _processing_status_sql(True, scope)
     membership, members = scope.membership_clause()
-    discovered = ""
-    added = "NULL"
-    added_join = ""
-    values = []
-    if section == "本周新收":
-        discovered = """WITH appearances AS (
-            SELECT CAST(j.value AS INTEGER) paper, r.started_at stamp
-            FROM sync_runs r, json_each(r.matched_paper_ids) j WHERE r.profile_id=?
-              AND r.requested_limit IS NOT NULL AND json_valid(r.matched_paper_ids)
-            UNION ALL
-            SELECT ps.paper_id, r.started_at FROM paper_processing_status ps
-            JOIN sync_runs r ON r.id=ps.sync_run_id WHERE r.profile_id=?
-              AND r.requested_limit IS NOT NULL
-        ), first_seen AS (SELECT paper,date(min(stamp),'localtime') added
-                         FROM appearances GROUP BY paper),"""
-        values.extend((scope.profile_id, scope.profile_id))
-        added = "fs.added"
-        added_join = "JOIN first_seen fs ON fs.paper=p.id"
-    hits = (f"topic_hits(p.title,p.abstract,{usable_translation_sql('title')},"
-            f"{usable_translation_sql('abstract')})" if topics else "0")
-    order = "hits DESC, (ai='relevant') DESC, (ai!='irrelevant') DESC, published DESC,id DESC"
-    condition = ""
-    if section in ("近期发表", "本周新收"):
-        column, days = ("published", 29) if section == "近期发表" else ("added", 6)
-        order = f"{column} DESC,id DESC"
-        condition = f"WHERE {column} BETWEEN date(?,'-{days} day') AND ?"
-    sql = f"""{discovered or 'WITH'} candidates AS MATERIALIZED (
-       SELECT p.id, {added} added, {hits} hits,
-              CASE WHEN p.issue_date IS NOT NULL AND p.online_date IS NOT NULL
-                   THEN min(p.issue_date,p.online_date)
-                   ELSE COALESCE(p.issue_date,p.online_date) END published,
-              COALESCE(json_extract({scope.classification_column},'$.decision'),'') ai
-       FROM papers p LEFT JOIN paper_translations pt ON pt.paper_id=p.id
-       {join} {added_join}
-       WHERE {membership} AND COALESCE({scope.human_decision_column},'undecided')='undecided'
-    ) SELECT id,added,published,count(*) OVER () total FROM candidates {condition}
-    ORDER BY {order} LIMIT ?"""
-    values.extend([*scope.join_values(), *members])
-    if condition:
-        values.extend([today.isoformat(), today.isoformat()])
+    # A personal import into a second direction is not a new discovery.
+    cutoff = "julianday(stamp)>julianday(?)" if since else (
+        "date(stamp,'localtime') BETWEEN date(?,'-6 day') AND ?"
+    )
+    params = [pid, pid, *members, *scope.join_values()]
+    params.extend([since] if since else [today.isoformat()] * 2)
+    condition = "human='undecided' AND member"
+    order = ("ready DESC,seen,(hits>=8) DESC,fresh DESC,(ai='irrelevant'),hits DESC,"
+             "(ai='relevant') DESC,(published IS NULL OR published>date('now','localtime')),"
+             "published DESC,id DESC")
+    if prioritize:
+        condition = "(human='undecided' AND member) OR (ready AND human!='irrelevant')"
+    elif section == "近期发表":
+        condition += " AND published BETWEEN date(?,'-29 day') AND ?"
+        params.extend([today.isoformat()] * 2)
+        order = "published DESC,id DESC"
+    elif section in ("本周新收", "新动态"):
+        condition = "human!='irrelevant' AND ((human='undecided' AND fresh) OR ready)"
+        order = "ready DESC,stamp DESC,hits DESC,id DESC"
+    elif revisit:
+        condition = ("human!='irrelevant' AND hits>=8 AND (bookmarked OR seen OR NOT member "
+                     "OR human!='undecided' OR published<date(?,'-30 days'))")
+        params.append(today.isoformat())
+        order = "bookmarked DESC, (human='related') DESC,hits DESC,published DESC,id DESC"
+    sql = f"""WITH appearances AS (
+        SELECT CAST(j.value AS INTEGER) paper,coalesce(r.finished_at,r.started_at) stamp
+        FROM sync_runs r,json_each(r.matched_paper_ids) j WHERE r.profile_id=?
+          AND r.requested_limit IS NOT NULL AND json_valid(r.matched_paper_ids)
+        UNION ALL
+        SELECT ps.paper_id,coalesce(r.finished_at,r.started_at) FROM paper_processing_status ps
+        JOIN sync_runs r ON r.id=ps.sync_run_id
+        WHERE r.profile_id=? AND r.requested_limit IS NOT NULL
+    ), first_seen AS (SELECT paper,min(stamp) stamp FROM appearances GROUP BY paper),
+    candidates AS MATERIALIZED (
+        SELECT p.id,stamp,({membership}) member,
+          topic_hits(p.title,p.abstract,{usable_translation_sql("title")},
+                     {usable_translation_sql("abstract")}) hits,
+          observed(p.id,p.doi,p.title) flags,
+          length(trim(coalesce(p.abstract,'')))>0 has_abstract,
+          CASE WHEN p.issue_date IS NOT NULL AND p.online_date IS NOT NULL
+               THEN min(p.issue_date,p.online_date)
+               ELSE COALESCE(p.issue_date,p.online_date) END published,
+          COALESCE({scope.current_decision},'') ai,
+          COALESCE({scope.human_decision_column},'undecided') human
+        FROM papers p LEFT JOIN paper_translations pt ON pt.paper_id=p.id
+        {join} LEFT JOIN first_seen fs ON fs.paper=p.id
+        WHERE {"1" if revisit else "member OR (flags & 6)"}
+    ), changes AS (
+        SELECT *,flags & 1 seen, (flags & 2)>0 AND has_abstract ready,
+            (flags & 4)>0 bookmarked,
+            coalesce((flags & 1)=0 AND ({cutoff}),0) fresh,
+            date(stamp,'localtime') added FROM candidates
+    ) SELECT *,fresh AND published<date(added,'-30 days') older_item,
+         count(*) OVER () total,sum(1-seen) OVER () unseen,
+         sum(fresh) OVER () arrived,sum(ready) OVER () readable,
+         sum(fresh AND published<date(added,'-30 days')) OVER () older
+       FROM changes WHERE {condition} ORDER BY {order} LIMIT ?"""
+    params.append(size)
+
+    def observed(key, doi, title):
+        item = dict(doi=doi, title=title)
+        seen = matches_identity(opened.get(key), item)
+        saved = matches_identity(shelf.get(key), item)
+        # An unopened quick bookmark may have been withdrawn before the abstract arrived.
+        pending = (seen or saved) and matches_identity(waiting.get(key), item)
+        return int(seen) + 2 * int(pending) + 4 * int(saved)
+
+    def count_hits(title, abstract, chinese_title, chinese_abstract):
+        if not (prioritize or revisit or section in ("新动态", "本周新收")):
+            return 0
+        return matcher(dict(title=title, abstract=abstract, chinese_title=chinese_title,
+                            chinese_abstract=chinese_abstract))[0]
+
     with database.connect() as conn:
-        if topics:
-            def count_hits(title, abstract, chinese_title, chinese_abstract):
-                paper = dict(title=title, abstract=abstract, chinese_title=chinese_title,
-                             chinese_abstract=chinese_abstract)
-                return len(matching_topics(paper, topics))
-            conn.create_function("topic_hits", 4, count_hits, deterministic=True)
-        rows = conn.execute(sql, [*values, size]).fetchall()
+        _register_assessment_check(conn)
+        conn.create_function("observed", 3, observed, deterministic=True)
+        conn.create_function("topic_hits", 4, count_hits, deterministic=True)
+        rows = conn.execute(sql, params).fetchall()
     if not rows:
         return [], 0
-    visible = _library_papers(database, journal="全部", abstract_state="全部", decision="全部",
-                              auto_decision="全部", year="全部", search="", scope=scope,
-                              paper_ids=tuple(row["id"] for row in rows), summary_only=True)
+    visible = _library_papers(
+        database, journal="全部", abstract_state="全部", decision="全部",
+        auto_decision="全部", year="全部", search="", scope=replace(scope, shared=True),
+        paper_ids=tuple(row["id"] for row in rows), summary_only=True,
+    )
     by_id = {p["id"]: p for p in visible}
     selected = []
     for row in rows:
         paper = by_id.get(row["id"])
-        if paper and paper["human_decision"] == "undecided":
-            paper["added"] = row["added"]
-            paper["publication_date"] = row["published"]
-            selected.append((paper, matching_topics(paper, topics)))
+        if not paper or paper["human_decision"] != row["human"]:
+            continue
+        paper.update(
+            opened=bool(row["seen"]), unseen_count=row["unseen"], publication_date=row["published"],
+            added=row["added"] if row["fresh"] else None, newly_readable=bool(row["ready"]),
+            previously_published=bool(row["older_item"]),
+            new_count=row["arrived"], older_count=row["older"] or 0, ready_count=row["readable"],
+            interest_clue=matcher(paper)[1], other_journals=not row["member"],
+        )
+        selected.append((paper, matching_topics(paper, topics)))
     return selected, rows[0]["total"]
 
 
@@ -474,6 +579,7 @@ def _library_count(
         {ps_join}
         WHERE {" AND ".join(conditions)}"""
     with database.connect() as connection:
+        _register_assessment_check(connection)
         return int(
             connection.execute(sql, [*active.join_values(), *values]).fetchone()[0]
         )
@@ -557,20 +663,62 @@ def _render_removal_controls(database: Database, paper: dict[str, object]) -> No
         st.rerun()
 
 
+def _action_key(direction, paper_id):
+    return f"reading_job_{direction}_{paper_id}"
+
+
+def start_paper_action(database, settings, direction, paper_id, action, run_id=None):
+    queue = SearchQueue(database)
+    try:
+        rid = run_id or library_processing_run(database, paper_id, direction)
+        job = queue.submit_paper_action(direction, rid, paper_id, action)
+        queue.start(settings)
+    except Exception:
+        st.error("这篇论文暂时无法开始处理。若已有任务在进行，请完成后重试。")
+        return False
+    st.session_state[_action_key(direction, paper_id)] = job
+    st.session_state.pop("library_export_data", None)
+    return True
+
+
+def show_paper_progress(database, direction, paper_id):
+    key = _action_key(direction, paper_id)
+    if notice := st.session_state.pop(key + "_message", None):
+        st.info(notice)
+    job = st.session_state.get(key)
+    if not job:
+        return False
+
+    @st.fragment(run_every=4)
+    def progress():
+        row = SearchQueue(database).status(job)
+        if not row or row["phase"] == "done":
+            st.session_state.pop(key, None)
+            st.session_state.pop("library_export_data", None)
+            if row:
+                st.session_state[key + "_message"] = row["progress"]
+            st.rerun()
+        if row["phase"].startswith(("paused:", "attention:")):
+            st.caption("处理已暂停，可在今日雷达继续。")
+        else:
+            st.caption(row["progress"])
+
+    progress()
+    return True
+
+
 def _render_reprocess_action(
     database: Database,
     settings: object,
     paper: dict[str, object],
     profile: object | None = None,
 ) -> None:
-    from eduecon_radar.services.pipeline_builder import (
-        build_enrichment_service,
-        build_local_pipeline_services,
-    )
-
-    notice_key = f"library_processing_notice_{paper['id']}"
-    if message := st.session_state.pop(notice_key, None):
-        st.info(message)
+    pid = int(paper["id"])
+    direction = getattr(profile, "profile_id", None) or DEFAULT_PROFILE_ID
+    if show_paper_progress(database, direction, pid):
+        return
+    if not getattr(settings, "deepseek_api_key", None):
+        return
     processing = paper.get("processing") or {}
     classification = processing.get("classification") or {}
     has_en = bool(str(paper.get("abstract") or "").strip())
@@ -581,71 +729,16 @@ def _render_reprocess_action(
     label = reprocessing_label(
         has_en, has_cn, classification.get("decision"), classification.get("screening_basis")
     )
-    if label is None:
-        if has_en and getattr(settings, "deepseek_api_key", None) and st.button(
-            "重新评估相关性", key=f"library_rescreen_{paper['id']}",
-            help="使用当前方向的提示词重新初筛，保留你的决定和备注。",
-        ):
-            paper_id = int(paper["id"])
-            try:
-                with st.spinner("正在重新评估相关性…"):
-                    services = build_local_pipeline_services(database, settings, profile=profile)
-                    run_id = library_processing_run(database, paper_id, services.profile_id)
-                    outcome = rescreen_paper(database, run_id, paper_id, services)
-            except Exception:
-                st.error("本次重新评估失败，可稍后重试。")
-            else:
-                if outcome.get("decision") in {"relevant", "irrelevant", "uncertain"}:
-                    st.session_state.pop("library_export_data", None)
-                    st.toast("已更新本方向的 AI 建议")
-                    st.rerun()
-                st.info("本次未获得可用的 AI 判断，可稍后重试。")
+    if label is None and not has_en:
         return
-    if not getattr(settings, "deepseek_api_key", None):
-        if not has_en and st.button("查找公开摘要", key=f"library_enrich_{paper['id']}"):
-            try:
-                with st.spinner("正在查找公开摘要…"):
-                    stats = build_enrichment_service(database, settings).enrich_papers(
-                        (int(paper["id"]),), workflow_batch_id=None, force_refresh=True,
-                    )
-            except Exception:
-                st.warning("摘要来源暂时无法访问，可稍后重试。")
-            else:
-                st.session_state[notice_key] = (
-                    "已获得原始摘要" if stats.enriched or stats.skipped_have_abstract
-                    else "本次未获得公开摘要，已保留检索记录"
-                )
-                st.session_state.pop("library_export_data", None)
-                st.rerun()
-        return
+    action = "complete" if label else "rescreen"
     if st.button(
-        label,
-        key=f"library_reprocess_{paper['id']}",
+        label or "重新评估相关性",
+        key=f"library_reprocess_{pid}" if label else f"library_rescreen_{pid}",
+        help="使用本机付费 AI 在后台处理，保留你的决定和备注。",
         use_container_width=True,
-    ):
-        try:
-            services = build_local_pipeline_services(database, settings, profile=profile)
-            with st.status(f"正在{label}…", expanded=True) as progress:
-                progress.update(label="正在获取/补全英文摘要…")
-                result = reprocess_library_paper(
-                    database,
-                    int(paper["id"]),
-                    services,
-                    force_abstract_refresh=True,
-                )
-                status = dict(result["status"] or {})
-                state_label = {
-                    "classified": "已更新本方向的自动判断",
-                    "needs_retry": "部分步骤需要重试",
-                    "needs_manual_abstract": "摘要源暂未提供，可稍后重试",
-                }.get(str(status.get("status") or ""), "处理完成")
-                progress.update(label=state_label, state="complete")
-        except Exception as exc:
-            st.error(f"{label}失败：{str(exc).replace('Authorization', '[redacted]')[:400]}")
-        else:
-            st.session_state[notice_key] = state_label
-            st.session_state.pop("library_export_data", None)
-            st.rerun()
+    ) and start_paper_action(database, settings, direction, pid, action):
+        st.rerun()
 
 
 _TAG_RE = re.compile(r"<[^>]+>")
@@ -667,12 +760,113 @@ def _clean_title(value: object) -> str:
     return _WHITESPACE_RE.sub(" ", text).strip()
 
 
+def review_draft(profile_id, paper, decision_key, note_key):
+    """Streamlit removes hidden widgets. Keep unfinished edits separately per paper."""
+    key = ("review_draft", profile_id, paper["id"], identity(paper))
+    current = (
+        zh_human_decision(paper.get("human_decision") or "undecided"),
+        str(paper.get("reviewer_notes") or ""),
+    )
+    drafts = st.session_state.setdefault("review_drafts", {})
+    if key not in drafts and paper.get("doi"):
+        old_key = (*key[:-1], str(paper["title"]).strip().casefold())
+        if old_key in drafts and matches_identity(old_key[-1], paper):
+            drafts[key] = drafts.pop(old_key)
+    decision, note = drafts.get(key, current)
+    for widget, value in ((decision_key, decision), (note_key, note)):
+        if widget not in st.session_state:
+            st.session_state[widget] = value
+
+    def remember():
+        # Streamlit can deliver an old callback as a paper leaves the screen.
+        if decision_key not in st.session_state or note_key not in st.session_state:
+            return
+        values = (st.session_state[decision_key], st.session_state[note_key])
+        if values == current:
+            drafts.pop(key, None)
+        else:
+            drafts[key] = values
+
+    def clear():
+        drafts.pop(key, None)
+        st.session_state.pop("library_export_data", None)
+
+    return remember, clear
+
+
+def missing_abstract_label(paper):
+    """A skipped lookup is not evidence that the journal has no abstract."""
+    metadata = paper.get("source_metadata") or {}
+    audit = metadata.get("abstract_enrichment") or {}
+    history = (paper.get("processing") or {}).get("abstract_retrieval") or {}
+    if audit.get("retryable") or audit.get("execution_state") == "retryable_error":
+        return "摘要来源暂不可用，可稍后重试"
+    reason = audit.get("final_reason") or history.get("final_reason")
+    if reason:
+        return "暂无摘要 · " + zh_stop_reason(reason)
+    return "当前只有题名与书目信息，尚未取得摘要"
+
+
+def abstract_actions(database, settings, profile, paper, run_id=None):
+    """Free background lookup and explicit manual intake on either reading surface."""
+    from eduecon_radar.services.manual_abstract import save_manual_abstract
+
+    pid = int(paper["id"])
+    direction = profile.profile_id
+    prefix = f"abstract_{direction}_{pid}"
+    if not st.session_state.get(_action_key(direction, pid)) and st.button(
+        "查找公开摘要", key=prefix + "_lookup"
+    ):
+        queue = SearchQueue(database)
+        rid = run_id or library_processing_run(database, pid, direction)
+        job = queue.submit_abstracts(direction, rid, paper_ids=(pid,))
+        if job:
+            queue.start(settings)
+            st.session_state[_action_key(direction, pid)] = job
+        else:
+            st.info("暂无需要查找的摘要。")
+    with st.expander("手动补充英文摘要"):
+        draft = prefix + "_draft"
+        field = prefix + "_text"
+
+        def remember():
+            st.session_state[draft] = st.session_state[field]
+
+        if field not in st.session_state:
+            st.session_state[field] = st.session_state.get(draft, "")
+        pasted = st.text_area("粘贴英文摘要", key=field, on_change=remember, height=120)
+        save_col, ai_col = st.columns(2)
+        save = save_col.button("只保存", key=prefix + "_save")
+        analyze = ai_col.button("保存并分析", key=prefix + "_process",
+                                disabled=not getattr(settings, "deepseek_api_key", None))
+        if not (save or analyze):
+            return
+        try:
+            saved = save_manual_abstract(database, pid, pasted, None)
+        except Exception:
+            st.error("英文摘要未能保存，已保留输入，请重试。")
+            return
+        if saved.get("error"):
+            st.error(saved["error"])
+            return
+        st.session_state.pop(draft, None)
+        st.session_state.pop("library_export_data", None)
+        notice = "已保存英文摘要"
+        if analyze:
+            if start_paper_action(database, settings, direction, pid, "complete", run_id):
+                notice += "，已安排后台分析"
+            else:
+                notice += "，暂未开始分析，可稍后重试"
+        st.session_state[_action_key(direction, pid) + "_message"] = notice
+        st.rerun()
+
+
 def _render_paper_card(
     database: Database,
     settings: object,
     paper: dict[str, object],
     profile: object | None = None,
-    *, opened: bool = False,
+    *, opened: bool = False, advance=None, has_next=False,
 ) -> None:
     hosted = getattr(settings, "hosted", False)
     excerpt = paper.get("abstract_source") == "publisher_excerpt"
@@ -701,14 +895,14 @@ def _render_paper_card(
         abstract_label if paper.get("abstract") else "暂无摘要",
         "complete" if paper.get("abstract") else "missing",
     )
-    if auto_decision or not hosted:
+    if auto_decision or (not hosted and not opened):
         badges += status_badge_html(
             f"自动：{zh_auto_decision(auto_decision)}", _decision_tone(auto_decision),
         )
     badges += status_badge_html(
         f"人工：{zh_human_decision(human_decision)}", _human_tone(human_decision),
     )
-    if not hosted:
+    if not hosted and not opened:
         badges += status_badge_html(
             zh_status(processing.get("status")),
             "complete" if processing.get("status") == "classified" else "pending",
@@ -733,9 +927,12 @@ def _render_paper_card(
         unsafe_allow_html=True,
     )
     details_key = f"library_details_{paper['id']}"
+    if paper.get("source_doi_conflict"):
+        st.warning(SOURCE_WARNING)
     profile_id = getattr(profile, "profile_id", None)
     def remember_open():
         if st.session_state.get(details_key) and profile_id:
+            ReadingDesk(database).mark_opened(profile_id, paper)
             ReadingDesk(database).put("resume/" + profile_id,
                                       {"paper": paper["id"], "identity": identity(paper)})
 
@@ -743,86 +940,121 @@ def _render_paper_card(
         "查看摘要与详情",
         key=details_key, on_change=remember_open,
     ):
-        authors = _authors_text(paper.get("authors"))
-        if authors:
-            st.caption(f"作者：{authors}")
-        if paper.get("chinese_abstract"):
-            st.markdown("**摘要节选 · 中文译文**" if excerpt else "**中文摘要**")
-            st.markdown(
-                '<div class="edr-reading-text">'
-                f'{escape(str(paper["chinese_abstract"]))}</div>',
-                unsafe_allow_html=True,
-            )
-        elif paper.get("abstract"):
-            st.markdown("**原始摘要**")
-            st.markdown(
-                f'<div class="edr-reading-text">{escape(str(paper["abstract"]))}</div>',
-                unsafe_allow_html=True,
-            )
-            st.caption(f"来源：{zh_abstract_source(paper.get('abstract_source'))}")
-        else:
-            st.caption("暂无摘要")
-        if paper.get("chinese_abstract") and paper.get("abstract"):
-            with st.expander("查看英文节选" if excerpt else "查看英文原文"):
+        reading, actions = st.columns([1.8, 1], gap="large") if opened else (
+            nullcontext(), nullcontext()
+        )
+        with reading:
+            authors = _authors_text(paper.get("authors"))
+            if authors:
+                st.caption(f"作者：{authors}")
+            if paper.get("chinese_abstract"):
+                st.markdown("**摘要节选 · 中文译文**" if excerpt else "**中文摘要**")
                 st.markdown(
-                    f'<div class="edr-reading-text edr-reading-text--source">'
-                    f'{escape(str(paper["abstract"]))}</div>',
+                    '<div class="edr-reading-text">'
+                    f'{escape(str(paper["chinese_abstract"]))}</div>',
                     unsafe_allow_html=True,
                 )
-                st.caption(
-                    f"来源：{zh_abstract_source(paper.get('abstract_source'))}"
+            elif paper.get("abstract"):
+                st.markdown("**原始摘要**")
+                st.markdown(
+                    f'<div class="edr-reading-text">{escape(str(paper["abstract"]))}</div>',
+                    unsafe_allow_html=True,
                 )
-        if reason := classification.get("reason"):
-            with st.expander("本方向 AI 初筛理由"):
-                st.write(reason)
-        profile_id = getattr(profile, "profile_id", None)
-        if profile_id and profile_store.profile_schema_ready(database):
-            desk = ReadingDesk(database)
-            saved = desk.shelf(profile_id).get(paper["id"]) == identity(paper)
-            if st.button("移出待读书架" if saved else "加入待读书架", key=f"shelve_{paper['id']}"):
-                desk.bookmark(profile_id, paper, not saved)
-                st.rerun()
-            notes = paper.get("source_metadata", {}).get("reading_notes", {})
-            if reading_note := notes.get(profile_id):
-                st.caption("阅读线索 · 编者整理")
-                st.write(reading_note)
-            with st.form(f"library_review_{profile_id}_{paper['id']}"):
-                options = list(HUMAN_DECISION_OPTIONS)
-                decision = st.radio(
-                    "人工决定", options, index=options.index(zh_human_decision(human_decision)),
-                    horizontal=True,
-                )
-                note = st.text_input("个人备注", value=str(paper.get("reviewer_notes") or ""),
-                                     max_chars=1000 if hosted else None)
-                if st.form_submit_button("保存人工决定"):
-                    paper_id = int(paper["id"])
-                    run_id = library_processing_run(database, paper_id, profile_id)
-                    save_human_decisions(
-                        database, run_id, {paper_id: (human_decision_from_zh(decision), note)},
+                st.caption(f"来源：{zh_abstract_source(paper.get('abstract_source'))}")
+                if not hosted:
+                    st.caption("翻译暂时失败，可重试。" if paper.get(
+                        "abstract_translation_status"
+                    ) == "failed" else "中文译文待补充")
+            else:
+                st.caption("仅有题名与书目信息。" if hosted else missing_abstract_label(paper))
+                if (not hosted and settings is not None and profile_id
+                        and not paper.get("source_doi_conflict")):
+                    abstract_actions(database, settings, profile, paper)
+            if paper.get("chinese_abstract") and paper.get("abstract"):
+                with st.expander("查看英文节选" if excerpt else "查看英文原文"):
+                    st.markdown(
+                        f'<div class="edr-reading-text edr-reading-text--source">'
+                        f'{escape(str(paper["abstract"]))}</div>',
+                        unsafe_allow_html=True,
                     )
-                    st.session_state.pop("library_export_data", None)
-                    st.toast("已保存人工决定")
-                    st.rerun()
-        elif paper.get("reviewer_notes"):
-            st.write(paper["reviewer_notes"])
-        if settings is not None and not hosted:
-            _render_reprocess_action(database, settings, paper, profile)
-        access = resolve_paper_access(
-            doi=doi,
-            open_access_url=str(paper.get("open_access_url") or "") or None,
-            source_url=str(paper.get("source_url") or "") or None,
-            source_metadata=dict(paper.get("source_metadata") or {}),
-        )
-        if access.preferred_url:
-            st.markdown(
-                '<a class="edr-access-link" target="_blank" '
-                'rel="noopener noreferrer" '
-                f'href="{escape(access.preferred_url, quote=True)}">'
-                f'打开公开页面 · {escape(access.preferred_label or "外部来源")} ↗</a>',
-                unsafe_allow_html=True,
+                    st.caption(
+                        f"来源：{zh_abstract_source(paper.get('abstract_source'))}"
+                    )
+            if reason := classification.get("reason"):
+                with st.expander("本方向 AI 初筛理由"):
+                    st.write(reason)
+            access = resolve_paper_access(
+                doi=doi,
+                open_access_url=str(paper.get("open_access_url") or "") or None,
+                source_url=str(paper.get("source_url") or "") or None,
+                source_metadata=dict(paper.get("source_metadata") or {}),
             )
-        if not hosted:
-            st.divider()
+            if access.preferred_url:
+                st.markdown(
+                    '<a class="edr-access-link" target="_blank" '
+                    'rel="noopener noreferrer" '
+                    f'href="{escape(access.preferred_url, quote=True)}">'
+                    f'打开公开页面 · {escape(access.preferred_label or "外部来源")} ↗</a>',
+                    unsafe_allow_html=True,
+                )
+        with actions:
+            profile_id = getattr(profile, "profile_id", None)
+            if profile_id and profile_store.profile_schema_ready(database):
+                desk = ReadingDesk(database)
+                saved = matches_identity(desk.shelf(profile_id).get(paper["id"]), paper)
+                if st.button(
+                    "移出待读书架" if saved else "加入待读书架", key=f"shelve_{paper['id']}"
+                ):
+                    desk.bookmark(profile_id, paper, not saved)
+                    st.rerun()
+                notes = paper.get("source_metadata", {}).get("reading_notes", {})
+                if reading_note := notes.get(profile_id):
+                    st.caption("阅读线索 · 编者整理")
+                    st.write(reading_note)
+                paper_id = int(paper["id"])
+                key = f"library_review_{profile_id}_{paper_id}"
+                remember, clear = review_draft(profile_id, paper, key + "_pick", key + "_note")
+                with st.container(border=True):
+                    decision = st.radio(
+                        "人工决定", list(HUMAN_DECISION_OPTIONS), horizontal=True,
+                        key=key + "_pick", on_change=remember,
+                    )
+                    note = st.text_input("个人备注", key=key + "_note", on_change=remember,
+                                         max_chars=1000 if hosted else None)
+                    label = "保存并返回" if advance else "保存人工决定"
+                    save, skip = st.columns([1.65, 1]) if has_next else (st, None)
+                    if save.button(
+                        "保存并下一篇" if has_next else label, key=key + "_save", type="primary",
+                        use_container_width=True,
+                    ):
+                        try:
+                            run_id = library_processing_run(database, paper_id, profile_id)
+                            changed = save_human_decisions(
+                                database, run_id, {paper_id: (human_decision_from_zh(decision),
+                                                             note)}, explicit=True,
+                            )
+                        except Exception:
+                            st.error("未能保存，已保留草稿。请重试。")
+                        else:
+                            clear()
+                            msg = "已保存" if changed else "未修改"
+                            if advance:
+                                if has_next:
+                                    st.toast(msg)
+                                else:
+                                    st.session_state["radar_notice_" + profile_id] = msg
+                                advance()
+                            st.toast(msg)
+                            st.rerun()
+                    if skip is not None and skip.button(
+                        "下一篇", key=key + "_skip", use_container_width=True
+                    ):
+                        advance()
+            elif paper.get("reviewer_notes"):
+                st.write(paper["reviewer_notes"])
+            if settings is not None and not hosted and not paper.get("source_doi_conflict"):
+                _render_reprocess_action(database, settings, paper, profile)
+        if not hosted and not opened:
             _render_removal_controls(database, paper)
 
 
@@ -882,10 +1114,11 @@ def _preset_rows(
             "DOI": str(paper.get("doi") or ""),
         }
         if preset in {"阅读版", "研究版"}:
+            english, chinese = export_abstracts(paper)
             row.update(
                 {
-                    "英文摘要": str(paper.get("abstract") or ""),
-                    "中文摘要": str(paper.get("chinese_abstract") or ""),
+                    "英文摘要": english,
+                    "中文摘要": chinese,
                     "摘要来源": zh_abstract_source(paper.get("abstract_source")),
                 }
             )
@@ -976,9 +1209,9 @@ def render(
         search = st.text_input(
             "搜索",
             key="library_search",
-            placeholder="输入中文或英文标题、DOI",
+            placeholder="标题、DOI、作者或本方向备注",
             max_chars=200 if getattr(settings, "hosted", False) else None,
-            help="在中文标题、英文标题和 DOI 中查找。",
+            help="可直接粘贴 DOI 链接。备注只搜索当前方向。",
         )
         # Three filters are used every session (whose judgement, which journal,
         # which year).  The rest describe the pipeline rather than the paper, so
@@ -1068,7 +1301,7 @@ def render(
     with st.expander("导出", expanded=False):
         st.markdown(
             '<p class="edr-export-intro">选择要生成的文件。'
-            "可下载 CSV 表格、Markdown 文本或 RIS 书目。</p>",
+            f"以下三种文件均使用当前筛选的 {total} 篇。可下载 CSV、Markdown 或 RIS。</p>",
             unsafe_allow_html=True,
         )
         for index, (label, choice_scope, choice_preset, purpose) in enumerate(
@@ -1102,6 +1335,7 @@ def render(
                     label=label,
                 )
         with st.expander("自定义导出范围"):
+            st.caption("选用其他范围时，将在当前方向范围内重新选取，忽略上方筛选。")
             scope = st.selectbox(
                 "导出范围",
                 list(LIBRARY_EXPORT_SCOPES),
@@ -1190,7 +1424,7 @@ def _prepare_export(
     prefix = (
         f"literature_radar_{profile_id}" if profile_id else "literature_radar"
     )
-    filename_base = f"{prefix}_{scope}_{date.today().isoformat()}"
+    filename_base = f"{prefix}_{label}_{preset}_{date.today().isoformat()}"
     st.session_state["library_export_data"] = (
         _rows_to_csv(rows),
         _rows_to_markdown(rows),

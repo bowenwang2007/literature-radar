@@ -60,6 +60,7 @@ from typing import Any, Protocol
 
 import yaml
 
+from eduecon_radar import __version__
 from eduecon_radar.resources import read_text
 from eduecon_radar.services.metadata_provenance import (
     load_source_priorities,
@@ -487,7 +488,7 @@ class RepecIdeasProviderConfig:
     extra_delay_seconds: float = 1.0
     index_ttl_seconds: int = 24 * 60 * 60
     user_agent: str = (
-        "LiteratureRadar/1.0 (personal literature review; JEL metadata; "
+        f"LiteratureRadar/{__version__} (personal literature review; JEL metadata; "
         "contact: local-operator)"
     )
 

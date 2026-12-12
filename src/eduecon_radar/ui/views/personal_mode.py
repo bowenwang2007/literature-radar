@@ -45,16 +45,12 @@ from eduecon_radar.services.local_pipeline import (
     export_mentor_markdown,
     export_research_csv,
     export_research_markdown,
-    process_batch,
-    rescreen_paper,
     resumable_paper_ids,
-    retranslate_abstract,
     run_profile_id,
     save_human_decisions,
     status_label,
+    sync_run_papers,
     sync_run_snapshot,
-    translate_titles,
-    translate_titles_for_paper_ids,
 )
 from eduecon_radar.services.migrations import ProductSafetyMigrationRequired
 from eduecon_radar.services.paper_lifecycle_state import (
@@ -71,7 +67,7 @@ from eduecon_radar.services.profile_store import (
     list_runs_for_profile,
     profile_coverage,
 )
-from eduecon_radar.services.reading_desk import ReadingDesk, identity
+from eduecon_radar.services.reading_desk import ReadingDesk, identity, matches_identity
 from eduecon_radar.services.retrieval_verification import (
     VerificationResult,
     cached_verification,
@@ -90,7 +86,6 @@ from eduecon_radar.services.ui_labels import (
     zh_abstract_source,
     zh_auto_decision,
     zh_confidence,
-    zh_human_decision,
     zh_screening_basis,
     zh_stop_reason,
     zh_validation_status,
@@ -204,19 +199,21 @@ def render(database: Database, settings: Settings) -> None:
                 desk.put("active_profile", chosen)
                 st.session_state["edr_profile"] = chosen
                 st.rerun()
-    if not hosted and not ai_configured and active_view != "今日雷达":
-        st.info(
-            "尚未配置 DeepSeek API Key：可以检索、人工审核与导出；"
-            "中文摘要与 AI 初筛需要先在根目录 .env 设置 DEEPSEEK_API_KEY。"
-        )
+    if not hosted and not ai_configured and active_view == "文献工作台" and not profiles_ready:
+        st.info("尚未配置 DeepSeek API Key。仍可检索、补摘要与审核。")
 
     queue = None if hosted else SearchQueue(database)
     jobs = []
     if queue is not None:
         queue.start(settings)
         jobs = queue.active(profile.profile_id)
-        if active_view != "今日雷达" and not jobs and (latest := queue.latest(profile.profile_id)):
-            jobs = [latest]
+        if active_view == "文献工作台":
+            waiting = st.session_state.get(f"waiting_search_{profile.profile_id}")
+            if (
+                waiting and all(job["id"] != waiting for job in jobs)
+                and (completed := queue.status(waiting))
+            ):
+                jobs.append(completed)
     if active_view != "文献工作台":
         st.session_state.pop(f"waiting_search_{profile.profile_id}", None)
     overview = active_view == "今日雷达" and not st.session_state.get(
@@ -242,14 +239,17 @@ def render(database: Database, settings: Settings) -> None:
         defaults = _recent_run_selection(
             [dict(last)] if last else [], registry, list(registry.groups), profile_registry
         )
-        daily_radar.render(database, settings, profile, queue, journals, defaults)
+        daily_radar.render(
+            database, settings, profile, queue, journals, defaults,
+            fetching=any(job["phase"] == "fetch" for job in jobs),
+        )
         return
     runs = list_runs_for_profile(database, profile.profile_id)
     if runs and not hosted:
         run_labels = {
             int(run["id"]): (
                 f"{run['query_start_date']} 至 {run['query_end_date']} · "
-                f"{_local_started_at(run['started_at'])} 获取 · #{run['id']}"
+                f"{_local_started_at(run['started_at'])} 获取"
             )
             for run in runs
         }
@@ -292,7 +292,7 @@ def render(database: Database, settings: Settings) -> None:
                     [RegistryJournal(**journal) for journal in original["journals"]],
                     date.fromisoformat(original["since"]),
                     date.fromisoformat(original["until"]),
-                    False,
+                    False, series=original.get("series"), retry_after=original["job_id"],
                 )
                 st.session_state[f"waiting_search_{profile.profile_id}"] = job_id
                 queue.start(settings)
@@ -300,7 +300,17 @@ def render(database: Database, settings: Settings) -> None:
         else:
             st.warning("期刊检索未全部完成，本批可能有遗漏。可在「新建检索」中重试同一范围。")
     if not hosted:
-        _render_workbench_status(snapshot, profile, _next_action(snapshot))
+        if snapshot["papers"]:
+            counts = snapshot["counts"]
+            st.markdown(
+                '<div class="edr-batch-line">'
+                f'当前研究方向 · {escape(profile.display_name)}　 本次获取 {counts["retrieved"]} 篇'
+                f'　 待补摘要 {counts["missing_abstract"]} 篇'
+                f'　 待审核 {counts["review_pending"]} 篇</div>',
+                unsafe_allow_html=True,
+            )
+        else:
+            _render_workbench_status(snapshot, profile, _next_action(snapshot))
     run_id = int(snapshot["run"]["id"])
     stage_key = f"batch_stage_{run_id}"
     if st.session_state.get(f"local_review_target_{run_id}"):
@@ -413,7 +423,10 @@ def _selected_snapshot(
     selected = st.session_state.get("local_run_id")
     run_id = selected if selected in run_ids else run_ids[0]
     run = next(item for item in runs if int(item["id"]) == run_id)
-    return sync_run_snapshot(database, run_id, run=run)
+    review = st.session_state.get(f"batch_stage_{run_id}", "逐篇审核") == "逐篇审核"
+    snapshot = sync_run_snapshot(database, run_id, run=run, summary_only=review)
+    snapshot["summary_only"] = review
+    return snapshot
 
 
 def _render_flow(snapshot: dict[str, object] | None) -> None:
@@ -662,6 +675,8 @@ def _render_retrieval_controls(
             "获取后自动翻译与初筛", value=bool(getattr(settings, "deepseek_api_key", None)),
             disabled=not getattr(settings, "deepseek_api_key", None), key="local_analyze_on_fetch",
         )
+        if not getattr(settings, "deepseek_api_key", None):
+            st.caption("可检索、补摘要与审核。翻译与初筛需在本机配置 DeepSeek。")
         if analyze:
             st.caption(f"本批自动分析最多 {BATCH_REQUEST_LIMIT} 次请求（含重试），保留全部论文。")
         submitted = st.form_submit_button(
@@ -686,7 +701,7 @@ def _render_retrieval_controls(
 def _render_search_activity(queue, profile_id, initial, *, overview=False):
     interval = 4 if initial["phase"] in {"fetch", "analysis"} else None
     if initial["phase"] == "abstracts":
-        interval = 60
+        interval = 10
     @st.fragment(run_every=interval)
     def activity():
         job = queue.status(initial["id"])
@@ -697,14 +712,17 @@ def _render_search_activity(queue, profile_id, initial, *, overview=False):
             st.session_state.pop(waiting)
             st.session_state["just_fetched_run"] = job["run_id"]
             st.rerun()
-        if overview and job["phase"] != initial["phase"]:
+        processing = st.session_state.get(f"batch_stage_{job['run_id']}") == "补全与重试"
+        if (overview or processing) and job["phase"] != initial["phase"]:
+            if processing and not overview:
+                st.session_state[f"processing_notice_{job['run_id']}"] = job["progress"]
             st.rerun()
         if job["phase"].startswith(("attention:", "paused:")):
             st.caption("已暂停" if job["phase"].startswith("paused:") else job["progress"])
             if st.button("继续处理", key=f"recover_search_{job['id']}"):
                 queue.restart(job["id"])
                 st.rerun()
-        elif job["phase"] in {"fetch", "analysis"}:
+        elif job["phase"] in {"fetch", "analysis", "abstracts"}:
             info, control = st.columns([5, 1])
             info.caption(job["progress"])
             if control.button("暂停处理", key=f"pause_search_{job['id']}"):
@@ -712,7 +730,7 @@ def _render_search_activity(queue, profile_id, initial, *, overview=False):
                 st.rerun()
         else:
             st.caption(job["progress"])
-            if job["run_id"] and initial["phase"] in {"analysis", "fetch"} and st.button(
+            if job["run_id"] and st.button(
                 "查看处理结果", key=f"open_result_{job['id']}"
             ):
                 st.session_state["just_fetched_run"] = job["run_id"]
@@ -1045,7 +1063,6 @@ def _render_processing_controls(
     profile: ProductProfile | None = None,
 ) -> None:
     run_id = int(snapshot["run"]["id"])
-    papers = snapshot["papers"]
     counts = snapshot.get("counts") or {}
     pending = int(counts.get("pending_processing", 0) or 0) + int(
         counts.get("needs_retry", 0) or 0
@@ -1062,136 +1079,53 @@ def _render_processing_controls(
             "可以直接进入人工审核。</p>",
             unsafe_allow_html=True,
         )
-    if pending:
-        st.caption("每次继续最多 10 篇，优先处理尚未尝试的论文。")
+    configured = bool(getattr(settings, "deepseek_api_key", None))
+    if not configured:
+        st.caption("可直接重试公开摘要。翻译和初筛需要先在本机配置 DeepSeek。")
+    elif pending:
+        st.caption("后台优先处理还未尝试的论文，跳过已有人工决定的论文。")
     if st.button(
-        "处理剩余论文",
-        type="primary",
-        key=f"local_process_{run_id}",
-        disabled=not pending,
-        use_container_width=True,
+        "处理剩余论文", type="primary", key=f"local_process_{run_id}",
+        disabled=not pending or not configured, use_container_width=True,
     ):
-        if not getattr(settings, "deepseek_api_key", None):
-            st.error("尚未配置DeepSeek API Key。请在根目录 .env 设置 DEEPSEEK_API_KEY。")
+        queue = SearchQueue(database)
+        pending_ids = resumable_paper_ids(database, run_id)
+        job = queue.submit_analysis(run_profile_id(database, run_id), run_id, pending_ids)
+        if job is None:
+            st.info("没有需要自动分析的待审论文。已决定的论文可在论文库中单独处理。")
         else:
-            # Same definition of "unfinished" as the CLI continuation command;
-            # papers left in an intermediate stage must stay reachable here too.
-            pending_ids = resumable_paper_ids(database, run_id)[:10]
-            if not pending_ids:
-                st.info("当前没有待处理的论文。")
-                return
-            try:
-                with st.status("正在处理剩余论文", expanded=True) as progress:
-                    completed: list[int] = []
-                    needs_abstract: list[int] = []
-                    needs_retry: list[int] = []
-                    failed: list[int] = []
-                    ai_calls = 0
-                    services = _build_services(database, settings, profile)
-                    progress.update(label="正在补译待处理论文的标题…")
-                    translate_titles_for_paper_ids(database, run_id, pending_ids, services)
-                    for index, paper_id in enumerate(pending_ids, 1):
-                        progress.update(
-                            label=f"正在处理第 {index}/{len(pending_ids)} 篇（摘要、翻译、初筛）…"
-                        )
-                        try:
-                            partial = process_batch(
-                                database,
-                                run_id,
-                                (paper_id,),
-                                services,
-                            )
-                        except Exception:
-                            LOGGER.exception(
-                                "单篇处理失败 run_id=%s paper_id=%s",
-                                run_id,
-                                paper_id,
-                            )
-                            failed.append(paper_id)
-                        else:
-                            completed.extend(partial.get("completed") or [])
-                            needs_abstract.extend(partial.get("needs_abstract") or [])
-                            needs_retry.extend(partial.get("needs_retry") or [])
-                            ai_calls += int(partial.get("ai_calls") or 0)
-                    progress.update(
-                        label=(
-                            f"完成 {len(completed)} 篇；"
-                            f"待补摘要 {len(needs_abstract)} 篇；"
-                            f"需重试 {len(needs_retry)} 篇"
-                            + (f"；失败 {len(failed)} 篇" if failed else "")
-                        ),
-                        state="complete",
-                    )
-            except Exception as exc:
-                _render_operation_error("论文处理失败", exc, stage="processing")
-            else:
-                st.session_state[f"processing_notice_{run_id}"] = (
-                    f"本次处理完成 {len(completed)} 篇；"
-                    f"待补摘要 {len(needs_abstract)} 篇；"
-                    f"需重试 {len(needs_retry)} 篇；"
-                    + (f"失败 {len(failed)} 篇；" if failed else "")
-                    + f"AI 调用 {ai_calls}。"
-                )
-                st.rerun()
+            queue.start(settings)
+            st.session_state[f"processing_notice_{run_id}"] = "已安排后台处理，可继续阅读。"
+            st.rerun()
     with st.expander("维护与重试"):
         title_col, abstract_col = st.columns(2)
         if title_col.button(
             "补译缺失标题",
-            key=f"local_translate_missing_titles_{run_id}",
+            key=f"local_translate_missing_titles_{run_id}", disabled=not configured,
             use_container_width=True,
         ):
-            try:
-                result = translate_titles(
-                    database,
-                    run_id,
-                    _build_services(database, settings, profile),
-                )
-            except Exception as exc:
-                _render_operation_error("标题补译失败", exc, stage="title_backfill")
-            else:
-                st.session_state[f"processing_notice_{run_id}"] = (
-                    f"已补译 {result['translated']} 篇；"
-                    f"待处理 {result['pending']} 篇；失败 {result['failed']} 篇。"
-                )
+            queue = SearchQueue(database)
+            job = queue.submit_titles(run_profile_id(database, run_id), run_id)
+            if job is not None:
+                queue.start(settings)
                 st.rerun()
+            else:
+                st.info("这次检索记录已变更，请重新打开。")
         if abstract_col.button(
             "重试缺失摘要",
             key=f"local_retry_missing_abstracts_{run_id}",
             use_container_width=True,
         ):
-            missing_ids = tuple(
-                int(paper["id"])
-                for paper in papers
-                if not paper.get("abstract")
-                and dict(dict(paper.get("processing") or {}).get("abstract_retrieval") or {}).get(
-                    "status"
-                )
-                != "not_applicable"
-            )
-            if not missing_ids:
-                st.info("本次获取的论文均已有英文摘要。")
+            queue = SearchQueue(database)
+            job = queue.submit_abstracts(run_profile_id(database, run_id), run_id)
+            if job is None:
+                st.info("本批没有需要补查的摘要。")
             else:
-                try:
-                    with st.spinner("正在重试摘要数据源……"):
-                        result = process_batch(
-                            database,
-                            run_id,
-                            missing_ids[:10],
-                            _build_services(database, settings, profile),
-                            force_abstract_refresh=True,
-                        )
-                except Exception as exc:
-                    _render_operation_error(
-                        "本次摘要重试失败",
-                        exc,
-                        stage="abstract_retrieval_retry_batch",
-                    )
-                else:
-                    st.session_state[f"processing_notice_{run_id}"] = (
-                        f"完成 {len(result['completed'])} 篇；"
-                        f"仍需人工补充摘要 {len(result['needs_abstract'])} 篇。"
-                    )
-                    st.rerun()
+                queue.start(settings)
+                st.session_state[f"processing_notice_{run_id}"] = (
+                    "正在后台补查公开摘要，不调用付费 AI。可继续阅读。"
+                )
+                st.rerun()
 
 
 def _condition_rows(classification: dict[str, object]) -> list[tuple[str, str]]:
@@ -1302,7 +1236,6 @@ def _render_review(
     snapshot: dict[str, object],
     profile: ProductProfile | None = None,
 ) -> None:
-    render_section_header("人工审核")
     with st.container(key="edr_review_workspace"):
         _render_review_workspace(database, settings, snapshot, profile)
 
@@ -1366,6 +1299,7 @@ def _render_review_workspace(
         for candidate_index, candidate in enumerate(papers):
             if int(candidate["id"]) == int(target_paper_id):
                 index = candidate_index
+                st.session_state[index_key] = index
                 break
     index = max(0, min(index, len(papers) - 1))
     notice_key = f"local_review_notice_{run_id}"
@@ -1406,12 +1340,22 @@ def _render_review_workspace(
 
     paper = papers[index]
     paper_id = int(paper["id"])
+    if snapshot.get("summary_only"):
+        detail = sync_run_papers(database, run_id, paper_ids=(paper_id,))
+        if not detail:
+            st.info("这篇论文已移出当前批次。请切换到下一篇。")
+            return
+        paper = detail[0]
     if profile and profile_store.profile_schema_ready(database):
         desk = ReadingDesk(database)
-        if target_paper_id is not None or st.session_state.pop(f"remember_reader_{run_id}", False):
+        if st.session_state.get("reader_open") != (profile.profile_id, run_id, paper_id):
+            desk.mark_opened(profile.profile_id, paper)
+            st.session_state["reader_open"] = (profile.profile_id, run_id, paper_id)
+        remember_reader = st.session_state.pop(f"remember_reader_{run_id}", False)
+        if target_paper_id is not None or remember_reader:
             desk.put("resume/" + profile.profile_id,
                      {"paper": paper_id, "identity": identity(paper), "run": run_id})
-        saved = desk.shelf(profile.profile_id).get(paper_id) == identity(paper)
+        saved = matches_identity(desk.shelf(profile.profile_id).get(paper_id), paper)
         if st.button("移出待读书架" if saved else "加入待读书架", key=f"reader_shelf_{paper_id}"):
             desk.put("resume/" + profile.profile_id,
                     {"paper": paper_id, "identity": identity(paper), "run": run_id})
@@ -1419,8 +1363,12 @@ def _render_review_workspace(
             st.rerun()
     processing = dict(paper.get("processing") or {})
     classification = dict(processing.get("classification") or {})
-    chinese_title = str(paper.get("chinese_title") or paper["title"])
-    english_title = str(paper["title"])
+    english_title = paper_library._clean_title(str(paper["title"]))
+    chinese_title = str(paper.get("chinese_title") or english_title)
+    original = (
+        f'<p class="edr-paper-title-en">{escape(english_title)}</p>'
+        if chinese_title != english_title else ""
+    )
     doi = str(paper.get("doi") or "").strip()
     doi_url = build_doi_url(doi)
     access = resolve_paper_access(
@@ -1447,7 +1395,7 @@ def _render_review_workspace(
     card = (
         '<div class="edr-paper-card">'
         f'<h3 class="edr-paper-title">{escape(chinese_title)}</h3>'
-        f'<p class="edr-paper-title-en">{escape(english_title)}</p>'
+        f"{original}"
         f'<p class="edr-paper-meta">{escape(meta)} · {doi_html}{access_html}</p>'
     )
     abstract = str(paper.get("abstract") or "")
@@ -1456,30 +1404,29 @@ def _render_review_workspace(
         card += f'<p class="edr-abstract">{escape(chinese_abstract or abstract)}</p>'
         source = zh_abstract_source(paper.get("abstract_source"))
         abstract_label = "中文译文" if chinese_abstract else "原始摘要"
+        if paper.get("abstract_source") == "publisher_excerpt":
+            abstract_label = "期刊摘要节选 · " + abstract_label
+        elif not chinese_abstract:
+            abstract_label += (
+                " · 翻译失败，可重试" if paper.get("abstract_translation_status") == "failed"
+                else " · 待翻译"
+            )
         card += f'<p class="edr-quiet">{abstract_label} · 来源：{escape(source)}</p>' 
     elif hosted:
         card += '<p class="edr-quiet">此条目收录了题名与书目信息。</p>'
     else:
-        retrieval = processing.get("abstract_retrieval")
-        retrieval = retrieval if isinstance(retrieval, dict) else {}
-        reason = zh_stop_reason(
-            retrieval.get("final_reason")
-            or (paper.get("abstract_enrichment") or {}).get("final_reason")
-        )
-        card += (
-            '<p class="edr-quiet">暂未自动获取摘要 · '
-            f"{escape(str(reason or '数据源未提供摘要'))}</p>"
-        )
+        reason = paper_library.missing_abstract_label(paper)
+        card += f'<p class="edr-quiet">{escape(reason)}</p>'
     card += "</div>"
     decision_key = f"local_review_{run_id}_{paper_id}_decision"
     note_key = f"local_review_{run_id}_{paper_id}_note"
-    if decision_key not in st.session_state:
-        human_decision = paper.get("human_decision") or "undecided"
-        st.session_state[decision_key] = zh_human_decision(human_decision)
-    if note_key not in st.session_state:
-        st.session_state[note_key] = str(paper.get("reviewer_notes") or "")
+    remember, clear = paper_library.review_draft(
+        getattr(profile, "profile_id", None) or run_id, paper, decision_key, note_key
+    )
     reading_col, review_col = st.columns([1.72, 1], gap="large")
     with reading_col, st.container(key="edr_review_reading_panel"):
+        if paper.get("source_doi_conflict"):
+            st.warning(paper_library.SOURCE_WARNING)
         st.markdown(card, unsafe_allow_html=True)
         if abstract and chinese_abstract:
             excerpt = paper.get("abstract_source") == "publisher_excerpt"
@@ -1490,92 +1437,8 @@ def _render_review_workspace(
                     f"{escape(abstract)}</div>",
                     unsafe_allow_html=True,
                 )
-        elif not abstract and not hosted:
-            st.info("暂未自动获取摘要")
-            if st.button(
-                "重新获取",
-                key=f"local_review_refetch_{run_id}_{paper_id}",
-            ):
-                try:
-                    with st.spinner("正在重试摘要数据源……"):
-                        stats = _build_enrichment_service(database, settings).enrich_papers(
-                            (paper_id,), workflow_batch_id=None, force_refresh=True,
-                        )
-                except Exception as exc:
-                    _render_operation_error(
-                        "摘要重新获取失败",
-                        exc,
-                        stage="abstract_retrieval_retry",
-                        paper_id=paper_id,
-                    )
-                else:
-                    st.session_state[notice_key] = (
-                        "已获得原始摘要" if stats.enriched or stats.skipped_have_abstract
-                        else "本次未获得公开摘要，已保留检索记录"
-                    )
-                    st.rerun()
-            pasted = st.text_area(
-                "粘贴英文摘要",
-                key=f"local_review_paste_{run_id}_{paper_id}",
-                height=120,
-            )
-            save_col, process_col = st.columns(2)
-            if save_col.button(
-                "只保存",
-                key=f"local_review_paste_save_{run_id}_{paper_id}",
-                use_container_width=True,
-            ):
-                try:
-                    from eduecon_radar.services.manual_abstract import (
-                        save_manual_abstract,
-                    )
-
-                    result = save_manual_abstract(database, paper_id, pasted, None)
-                except Exception as exc:
-                    _render_operation_error(
-                        "英文摘要保存失败",
-                        exc,
-                        stage="manual_abstract_save",
-                        paper_id=paper_id,
-                    )
-                else:
-                    if result.get("error"):
-                        st.error(str(result["error"]))
-                    else:
-                        st.toast("英文摘要已保存")
-                        st.rerun()
-            if process_col.button(
-                "保存并分析",
-                key=f"local_review_paste_process_{run_id}_{paper_id}",
-                disabled=not getattr(settings, "deepseek_api_key", None),
-                use_container_width=True,
-            ):
-                try:
-                    from eduecon_radar.services.manual_abstract import (
-                        save_manual_abstract,
-                    )
-
-                    saved = save_manual_abstract(database, paper_id, pasted, None)
-                    if saved.get("error"):
-                        st.error(str(saved["error"]))
-                    else:
-                        with st.spinner("正在翻译并初筛这一篇……"):
-                            process_batch(
-                                database,
-                                run_id,
-                                (paper_id,),
-                                _build_services(database, settings, profile),
-                            )
-                except Exception as exc:
-                    _render_operation_error(
-                        "保存并分析失败",
-                        exc,
-                        stage="manual_abstract_processing",
-                        paper_id=paper_id,
-                    )
-                else:
-                    st.toast("已保存并完成分析")
-                    st.rerun()
+        elif not abstract and not hosted and profile and not paper.get("source_doi_conflict"):
+            paper_library.abstract_actions(database, settings, profile, paper, run_id)
 
     with review_col, st.container(key="edr_review_decision_panel"):
         # A review screen is a decision tool, not a report about the model.  The
@@ -1588,32 +1451,25 @@ def _render_review_workspace(
             screening_state_from_classification(classification)
         )
         decision_badge = status_badge_html(
-            decision_zh, _auto_decision_tone(classification.get("decision"))
+            f"AI 建议：{decision_zh}" if classification.get("decision") in {
+                "relevant", "irrelevant", "uncertain"
+            } and classification.get("screening_basis") != "deterministic_metadata_rule"
+            else decision_zh,
+            _auto_decision_tone(classification.get("decision")),
         )
-        st.markdown(
-            '<div class="edr-decision-head">'
-            f'<div class="edr-review-panel-title">{REVIEW_PANEL_TITLE}</div>'
-            f'<div class="edr-decision-badges">{decision_badge}'
-            f'<span class="edr-decision-basis">{escape(judgment_label)}</span></div>'
-            "</div>",
-            unsafe_allow_html=True,
-        )
-        human_decision = paper.get("human_decision") or "undecided"
-        suggestion = None
-        if human_decision == "undecided":
-            suggestion = {
-                "relevant": "相关",
-                "irrelevant": "无关",
-                "uncertain": "不确定",
-            }.get(str(classification.get("decision") or ""))
-        # The suggestion has to be read *before* the choice, not after it, so the
-        # caption sits above the control it is advising on.
-        if suggestion:
+        if hosted:
+            st.markdown("**我的阅读判断**")
+        else:
             st.markdown(
-                f'<p class="edr-decision-hint">AI 建议：{escape(suggestion)}</p>',
+                '<div class="edr-decision-head">'
+                f'<div class="edr-review-panel-title">{REVIEW_PANEL_TITLE}</div>'
+                f'<div class="edr-decision-badges">{decision_badge}'
+                f'<span class="edr-decision-basis">{escape(judgment_label)}</span></div>'
+                "</div>",
                 unsafe_allow_html=True,
             )
-        elif human_decision != "undecided":
+        human_decision = paper.get("human_decision") or "undecided"
+        if human_decision != "undecided":
             st.markdown(
                 '<p class="edr-decision-hint edr-decision-hint--quiet">'
                 "这篇论文已有你保存的人工决定，修改后再次保存即可覆盖。</p>",
@@ -1630,12 +1486,12 @@ def _render_review_workspace(
                 f'<p class="edr-decision-hint">AI 理由 · {escape(preview)}</p>',
                 unsafe_allow_html=True,
             )
-        with st.form(f"review_decision_{run_id}_{paper_id}", enter_to_submit=False):
+        with st.container(key=f"review_decision_{run_id}_{paper_id}"):
             decision = st.radio(
                 "人工决定",
                 list(HUMAN_DECISION_OPTIONS),
                 horizontal=True,
-                key=decision_key,
+                key=decision_key, on_change=remember,
                 label_visibility="collapsed",
             )
             # The note belongs to the decision and is saved by the same button, so it
@@ -1643,7 +1499,7 @@ def _render_review_workspace(
             with st.expander("添加个人备注（可选）"):
                 note = st.text_input(
                     "备注内容",
-                    key=note_key,
+                    key=note_key, on_change=remember,
                     placeholder="只记录需要回看的信息",
                     max_chars=1000 if hosted else None,
                     label_visibility="collapsed",
@@ -1652,91 +1508,60 @@ def _render_review_workspace(
             # One save path, not two: "save and continue" also stores the decision on
             # the last paper, so there is no unreachable state at the end of a queue
             # and no second button that does almost the same thing.
-            if st.form_submit_button(
+            if st.button(
                 "保存并下一篇",
                 type="primary",
                 key=f"local_review_save_next_{run_id}",
                 use_container_width=True,
             ):
                 try:
-                    save_human_decisions(database, run_id, drafts)
+                    changed = save_human_decisions(database, run_id, drafts, explicit=True)
                 except Exception as exc:
                     _render_operation_error("人工决定保存失败", exc, stage="human_review")
                 else:
-                    st.session_state.pop("library_export_data", None)
-                    st.session_state.pop(decision_key, None)
-                    st.session_state.pop(note_key, None)
+                    clear()
                     st.session_state[f"remember_reader_{run_id}"] = True
                     following = _next_unread(papers, index)
                     st.session_state[index_key] = following if following is not None else index
-                    st.session_state[notice_key] = (
-                        "已保存，进入下一篇待审核论文" if following is not None else "已保存"
+                    message = "已保存" if changed else "未修改"
+                    st.session_state[notice_key] = message + (
+                        "，进入下一篇待审核论文" if following is not None else ""
                     )
                     st.rerun()
-        with st.expander("AI 判断依据与原文证据"):
-            st.markdown(
-                _ai_reasoning_block(
-                    classification,
-                    list(classification.get("evidence") or []),
-                    has_abstract=bool(abstract), title=english_title, abstract=abstract,
-                ),
-                unsafe_allow_html=True,
-            )
-            retrieval = processing.get("abstract_retrieval")
-            if retrieval:
-                st.write("摘要获取记录")
-                st.json(retrieval)
-            if classification:
-                st.write("自动判断记录")
-                st.json(classification)
-            else:
-                st.write("暂无自动判断详情")
-        if not hosted and paper.get("abstract"):
-            with st.expander("更多操作"):
-                if st.button(
-                    "重新翻译本文摘要",
-                    key=f"local_review_retranslate_{run_id}_{paper_id}",
-                    use_container_width=True,
-                ):
-                    try:
-                        with st.spinner("正在重新翻译中文摘要……"):
-                            retranslate_abstract(
-                                database,
-                                run_id,
-                                paper_id,
-                                _build_services(database, settings, profile),
-                            )
-                    except Exception as exc:
-                        _render_operation_error(
-                            "重新翻译摘要失败",
-                            exc,
-                            stage="abstract_retranslation",
-                            paper_id=paper_id,
-                        )
-                    else:
-                        st.rerun()
-                if st.button(
-                    "重新筛选本文",
-                    key=f"local_review_rescreen_{run_id}_{paper_id}",
-                    use_container_width=True,
-                ):
-                    try:
-                        with st.spinner("正在重新筛选本文……"):
-                            rescreen_paper(
-                                database,
-                                run_id,
-                                paper_id,
-                                _build_services(database, settings, profile),
-                            )
-                    except Exception as exc:
-                        _render_operation_error(
-                            "重新筛选失败",
-                            exc,
-                            stage="rescreen",
-                            paper_id=paper_id,
-                        )
-                    else:
-                        st.rerun()
+        if not hosted:
+            with st.expander("AI 判断依据与原文证据"):
+                st.markdown(
+                    _ai_reasoning_block(
+                        classification,
+                        list(classification.get("evidence") or []),
+                        has_abstract=bool(abstract), title=english_title, abstract=abstract,
+                    ),
+                    unsafe_allow_html=True,
+                )
+                retrieval = processing.get("abstract_retrieval")
+                if retrieval:
+                    st.write("摘要获取记录")
+                    st.json(retrieval)
+                if classification:
+                    st.write("自动判断记录")
+                    st.json(classification)
+                else:
+                    st.write("暂无自动判断详情")
+        if not hosted and profile and not paper.get("source_doi_conflict"):
+            busy = paper_library.show_paper_progress(database, profile.profile_id, paper_id)
+            if not busy and abstract and getattr(settings, "deepseek_api_key", None):
+                with st.expander("更多操作"):
+                    for action, key, label in (
+                        ("translate", "retranslate", "重新翻译本文摘要"),
+                        ("rescreen", "rescreen", "重新筛选本文"),
+                    ):
+                        if st.button(
+                            label, key=f"local_review_{key}_{run_id}_{paper_id}",
+                            help="使用本机付费 AI，在后台处理。", use_container_width=True,
+                        ) and paper_library.start_paper_action(
+                            database, settings, profile.profile_id, paper_id, action, run_id
+                        ):
+                            st.rerun()
 
 
 def _render_verification_summary_section(
@@ -2380,8 +2205,8 @@ def _render_export_controls(database: Database, snapshot: dict[str, object]) -> 
     )
     st.markdown(
         '<div class="edr-export-choice"><b>导师分享版</b>'
-        "<span>只含有依据的内容：原始文献字段、正式翻译与独立人工备注，"
-        "不含 AI 判断与个人工作信息。</span></div>",
+        f"<span>本批全部 {len(papers)} 篇 · 书目信息、原始摘要与译文。"
+        "不含个人备注、人工决定或 AI 判断。</span></div>",
         unsafe_allow_html=True,
     )
     mentor_csv = export_mentor_csv(papers)

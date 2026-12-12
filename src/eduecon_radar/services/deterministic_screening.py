@@ -640,7 +640,7 @@ class DeterministicScreeningService:
             recheck=recheck,
             review=review,
             raw_payload=raw_responses,
-            ai_calls=1 + int(recheck and review is not None),
+            ai_calls=1 + int(recheck),
             input_tokens=input_tokens,
             output_tokens=output_tokens,
             reused=False,
@@ -764,10 +764,15 @@ class DeterministicScreeningService:
         if output is None:
             final_status = "parse_failed"
         with self.database.connect() as connection:
-            connection.execute(
-                """UPDATE paper_screenings SET stale=1 WHERE paper_id=? AND stale=0""",
-                (paper_id,),
-            )
+            # Each direction has its own versioned prompt. Keep other
+            # directions' results and the last good answer if a refresh fails.
+            if status == "classified":
+                connection.execute(
+                    """UPDATE paper_screenings SET stale=1
+                    WHERE paper_id=? AND stale=0 AND prompt_version=?
+                    AND COALESCE(model_name,'')=?""",
+                    (paper_id, self.prompt_version, self.model or ""),
+                )
             connection.execute(
                 """INSERT INTO paper_screenings
                 (paper_id,task_id,input_hash,model_decision,education_centrality,
@@ -778,7 +783,7 @@ class DeterministicScreeningService:
                  validation_status,validation_errors_json,stale,review_decision,
                  final_model_decision,disagreement_reason,validated_evidence_json,
                  review_reason,review_model_name,review_prompt_version,created_at,updated_at)
-                VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,0,?,?,?,?,?,?,?,?,?)""",
+                VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                 (
                     paper_id,
                     task_id,
@@ -810,6 +815,7 @@ class DeterministicScreeningService:
                     EVIDENCE_VALIDATION_VERSION,
                     final_status,
                     json.dumps(list(validation.errors), ensure_ascii=False),
+                    int(status != "classified"),
                     review_decision,
                     final,
                     disagreement,
@@ -979,8 +985,10 @@ class DeterministicScreeningService:
             rows = connection.execute(
                 """SELECT * FROM paper_screenings
                 WHERE paper_id=? AND input_hash=? AND stale=0 AND prompt_version=?
+                  AND COALESCE(model_name,'')=?
+                  AND validation_status NOT IN ('parse_failed','recheck_failed')
                 ORDER BY id DESC LIMIT 1""",
-                (paper_id, input_hash, self.prompt_version),
+                (paper_id, input_hash, self.prompt_version, self.model or ""),
             ).fetchall()
         return dict(rows[0]) if rows else None
 

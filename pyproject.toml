@@ -4,7 +4,8 @@ build-backend = "hatchling.build"
 
 [project]
 name = "eduecon-radar"
-version = "0.5.0"
+dynamic = ["version"]
+license = "MIT"
 description = "A personal literature radar for economics and social science research"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -28,13 +29,76 @@ dev = [
 [project.scripts]
 eduecon-radar = "eduecon_radar.cli:main"
 
+[tool.hatch.version]
+path = "src/eduecon_radar/__init__.py"
+
+# A local checkout can also hold a research library, exports and credentials.
+# Never walk the whole working directory to create a source distribution.
+[tool.hatch.build.targets.sdist]
+only-include = [
+  "src/eduecon_radar", "tests", "config", "manifests", "migrations", "prompts",
+  "journals.yaml", "requirements.txt", "run_web.ps1", ".streamlit/config.toml",
+  "scripts/check_import_boundary.py", "scripts/check_packaging.py",
+  "scripts/repair_doi_conflicts.py", "README.md", "docs/releases.md", "LICENSE",
+  "docs/local.md", "docs/design.md", "docs/maintain.md", "docs/workspace.jpg",
+  "docs/radar.jpg", ".env.example", ".gitignore", ".gitattributes",
+]
+# Explicit files above are copied directly. For directory entries only ship
+# code, runtime assets and test fixtures, even when .git is not available.
+exclude = [
+  "*", "!/src/eduecon_radar/**/*.py", "!/tests/**/*.py",
+  "!/tests/fixtures/crossref_journal_identities.json", "!/tests/fixtures/repec_jel_D91.html",
+  "!/tests/fixtures/education_economics_screening/papers.yaml",
+  "!/manifests/*_schema_manifest.json", "!/migrations/[0-9][0-9][0-9][0-9]_*.sql",
+  "!/prompts/*_system.txt", "!/prompts/*_user.txt",
+  "!/config/ai_budget.yaml", "!/config/*_sources.yaml", "!/config/public_papers.json",
+  "!/config/repec_series.json", "!/config/journals/catalog.json",
+  "!/config/profiles/*/profile.yaml", "!/config/profiles/*/prompts/screening_*.txt",
+  "!/config/domains/education_economics/*.yaml",
+  "!/config/domains/education_economics/prompts/manifest.yaml",
+  "!/config/domains/education_economics/prompts/education_economics_*.txt",
+  "!/config/domains/education_economics/gold_sets/*.yaml",
+  "!/config/domains/education_economics/gold_sets/gold_set_template.csv",
+  "!/config/domains/education_economics/gold_sets/fixtures/phase3_papers.yaml",
+  "!/config/domains/education_economics/gold_sets/fixtures/phase4_semantic_judgments.json",
+  "!/config/domains/education_economics/gold_sets/fixtures/test_gold_set.csv",
+]
+
 [tool.hatch.build.targets.wheel]
 packages = ["src/eduecon_radar"]
+exclude = ["*", "!/src/eduecon_radar/**/*.py"]
 
+# Hatchling bypasses exclusions for force-include directories. List files only.
 [tool.hatch.build.targets.wheel.force-include]
-"migrations" = "eduecon_radar/resources/migrations"
-"prompts" = "eduecon_radar/resources/prompts"
-"manifests" = "eduecon_radar/resources/manifests"
+"manifests/gold_schema_manifest.json" = "eduecon_radar/resources/manifests/gold_schema_manifest.json"
+"manifests/production_schema_manifest.json" = "eduecon_radar/resources/manifests/production_schema_manifest.json"
+"manifests/validation_schema_manifest.json" = "eduecon_radar/resources/manifests/validation_schema_manifest.json"
+"migrations/0001_add_paper_translations.sql" = "eduecon_radar/resources/migrations/0001_add_paper_translations.sql"
+"migrations/0002_add_workflow_batches.sql" = "eduecon_radar/resources/migrations/0002_add_workflow_batches.sql"
+"migrations/0003_add_domain_evidence_runs.sql" = "eduecon_radar/resources/migrations/0003_add_domain_evidence_runs.sql"
+"migrations/0004_add_domain_semantic_runs.sql" = "eduecon_radar/resources/migrations/0004_add_domain_semantic_runs.sql"
+"migrations/0005_add_gold_set_and_calibration.sql" = "eduecon_radar/resources/migrations/0005_add_gold_set_and_calibration.sql"
+"migrations/0006_add_validation_batches.sql" = "eduecon_radar/resources/migrations/0006_add_validation_batches.sql"
+"migrations/0007_add_runtime_leases_and_task_reviews.sql" = "eduecon_radar/resources/migrations/0007_add_runtime_leases_and_task_reviews.sql"
+"migrations/0008_add_metadata_provenance_and_ai_budgets.sql" = "eduecon_radar/resources/migrations/0008_add_metadata_provenance_and_ai_budgets.sql"
+"migrations/0009_add_gold_governance.sql" = "eduecon_radar/resources/migrations/0009_add_gold_governance.sql"
+"migrations/0010_add_overnight_pipeline.sql" = "eduecon_radar/resources/migrations/0010_add_overnight_pipeline.sql"
+"migrations/0011_add_product_safety_and_verification.sql" = "eduecon_radar/resources/migrations/0011_add_product_safety_and_verification.sql"
+"migrations/0012_add_verification_intake.sql" = "eduecon_radar/resources/migrations/0012_add_verification_intake.sql"
+"migrations/0013_add_profile_scoped_assessment.sql" = "eduecon_radar/resources/migrations/0013_add_profile_scoped_assessment.sql"
+"migrations/0014_add_jel_observations.sql" = "eduecon_radar/resources/migrations/0014_add_jel_observations.sql"
+"prompts/batch_title_system.txt" = "eduecon_radar/resources/prompts/batch_title_system.txt"
+"prompts/batch_title_user.txt" = "eduecon_radar/resources/prompts/batch_title_user.txt"
+"prompts/personal_relevance_system.txt" = "eduecon_radar/resources/prompts/personal_relevance_system.txt"
+"prompts/personal_relevance_user.txt" = "eduecon_radar/resources/prompts/personal_relevance_user.txt"
+"prompts/relevance_system.txt" = "eduecon_radar/resources/prompts/relevance_system.txt"
+"prompts/relevance_user.txt" = "eduecon_radar/resources/prompts/relevance_user.txt"
+"prompts/summary_system.txt" = "eduecon_radar/resources/prompts/summary_system.txt"
+"prompts/summary_user.txt" = "eduecon_radar/resources/prompts/summary_user.txt"
+"prompts/translation_abstract_system.txt" = "eduecon_radar/resources/prompts/translation_abstract_system.txt"
+"prompts/translation_abstract_user.txt" = "eduecon_radar/resources/prompts/translation_abstract_user.txt"
+"prompts/translation_title_system.txt" = "eduecon_radar/resources/prompts/translation_title_system.txt"
+"prompts/translation_title_user.txt" = "eduecon_radar/resources/prompts/translation_title_user.txt"
 "journals.yaml" = "eduecon_radar/resources/journals.yaml"
 "config/public_papers.json" = "eduecon_radar/resources/config/public_papers.json"
 "config/abstract_sources.yaml" = "eduecon_radar/resources/config/abstract_sources.yaml"

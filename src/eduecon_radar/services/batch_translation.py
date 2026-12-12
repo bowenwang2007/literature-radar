@@ -20,6 +20,7 @@ from pydantic import BaseModel, Field
 
 from eduecon_radar.db import Database, utcnow
 from eduecon_radar.services.deepseek import DeepSeekClient, DeepSeekError, DeepSeekResponse
+from eduecon_radar.services.paper_lifecycle_state import translation_ready
 
 LOGGER = logging.getLogger(__name__)
 
@@ -112,7 +113,9 @@ class BatchTitleTranslationService:
             if existing and source == "human_edited":
                 translated += 1
                 continue
-            if existing and self._translation_matches_title(paper_id, row):
+            if translation_ready(existing, row["title_translation_status"], source) and (
+                self._translation_matches_title(row)
+            ):
                 translated += 1
                 continue
             if not title:
@@ -155,7 +158,8 @@ class BatchTitleTranslationService:
             missing.extend(result["missing"])
         # Retry papers missing from otherwise-valid batch responses in smaller batches.
         if missing and self.client is not None:
-            for batch in self._chunks(missing, max(1, self.batch_size // 2)):
+            retry, missing = missing, []
+            for batch in self._chunks(retry, max(1, self.batch_size // 2)):
                 result = self._translate_batch_with_fallback(
                     list(batch),
                     task_id=task_id,
@@ -167,14 +171,7 @@ class BatchTitleTranslationService:
                 output_tokens += result["output_tokens"]
                 translated_in_batches += int(result["translated"])
                 failed_in_batches += int(result["failed"])
-                missing = [
-                    item
-                    for item in missing
-                    if any(
-                        int(candidate["id"]) == int(item["id"])
-                        for candidate in result["missing"]
-                    )
-                ]
+                missing.extend(result["missing"])
         for item in missing:
             paper_id = int(item["id"])
             failed += 1
@@ -223,7 +220,10 @@ class BatchTitleTranslationService:
             self._guard()
         except Exception as exc:
             reasons.append(_safe_failure(exc))
-            if depth < self.max_split_depth and len(batch) > 1:
+            # A shorter prompt can fix invalid output. Repeating a transport
+            # failure, quota error or cancelled request only burns the budget.
+            if (isinstance(exc, DeepSeekError) and (exc.raw_response or exc.validation_error)
+                    and depth < self.max_split_depth and len(batch) > 1):
                 mid = len(batch) // 2
                 left = self._translate_batch_with_fallback(
                     batch[:mid], task_id=task_id, depth=depth + 1, reasons=reasons
@@ -232,7 +232,7 @@ class BatchTitleTranslationService:
                     batch[mid:], task_id=task_id, depth=depth + 1, reasons=reasons
                 )
                 return {
-                    "ai_calls": int(left["ai_calls"]) + int(right["ai_calls"]),
+                    "ai_calls": 1 + int(left["ai_calls"]) + int(right["ai_calls"]),
                     "input_tokens": int(left["input_tokens"]) + int(right["input_tokens"]),
                     "output_tokens": int(left["output_tokens"]) + int(right["output_tokens"]),
                     "missing": [*left["missing"], *right["missing"]],
@@ -244,7 +244,7 @@ class BatchTitleTranslationService:
                 reasons.append(f"paper {paper_id}: {_safe_failure(exc)}")
                 self._record_failure(paper_id, "batch_call_failed")
             return {
-                "ai_calls": 0,
+                "ai_calls": int(isinstance(exc, DeepSeekError)),
                 "input_tokens": 0,
                 "output_tokens": 0,
                 "missing": [],
@@ -291,8 +291,11 @@ class BatchTitleTranslationService:
                     error_message=str(exc),
                 )
                 continue
-            translated_count += 1
-            self._save_success(paper_id, original, validated, response)
+            if self._save_success(paper_id, original, validated):
+                translated_count += 1
+            else:
+                failed_count += 1
+                reasons.append(f"paper {paper_id}: title changed while translating")
         return {
             "ai_calls": 1,
             "input_tokens": response.input_tokens,
@@ -328,14 +331,18 @@ class BatchTitleTranslationService:
     def _load_candidates(self, paper_ids: Sequence[int]) -> list[dict[str, object]]:
         placeholders = ",".join("?" for _ in paper_ids)
         sql = f"""SELECT p.id,p.title,pt.chinese_title,pt.title_translation_source,
-        pt.title_translation_status,pt.source_title_hash
+        pt.title_translation_status,COALESCE(pt.source_title_hash,
+            json_extract(p.source_metadata_json,
+                         '$.title_translation_provenance.source_title_sha256')
+        ) source_title_hash
         FROM papers p LEFT JOIN paper_translations pt ON pt.paper_id=p.id
         WHERE p.id IN ({placeholders}) ORDER BY p.id"""
         with self.database.connect() as connection:
             rows = [dict(row) for row in connection.execute(sql, list(paper_ids)).fetchall()]
         return rows
 
-    def _translation_matches_title(self, paper_id: int, row: dict[str, object]) -> bool:
+    @staticmethod
+    def _translation_matches_title(row: dict[str, object]) -> bool:
         stored_hash = row.get("source_title_hash")
         if stored_hash:
             return str(stored_hash) == hashlib.sha256(
@@ -343,25 +350,24 @@ class BatchTitleTranslationService:
             ).hexdigest()
         # Legacy rows have no stored hash; keep the existing translation instead
         # of repeating an AI call when the paper title has not changed.
-        with self.database.connect() as connection:
-            metadata = connection.execute(
-                "SELECT source_metadata_json FROM papers WHERE id=?", (paper_id,)
-            ).fetchone()
-        provenance = {}
-        if metadata:
-            provenance = json.loads(metadata[0] or "{}").get("title_translation_provenance")
-        if isinstance(provenance, dict) and provenance.get("source_title_sha256"):
-            return str(provenance["source_title_sha256"]) == hashlib.sha256(
-                str(row["title"] or "").encode("utf-8")
-            ).hexdigest()
         return True
 
     def _save_success(
-        self, paper_id: int, original: str, chinese_title: str, response: DeepSeekResponse
-    ) -> None:
+        self, paper_id: int, original: str, chinese_title: str
+    ) -> bool:
         now = utcnow()
         digest = hashlib.sha256(original.encode("utf-8")).hexdigest()
         with self.database.connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            row = connection.execute(
+                """SELECT p.title,p.source_metadata_json,pt.title_translation_source
+                FROM papers p LEFT JOIN paper_translations pt ON pt.paper_id=p.id
+                WHERE p.id=?""", (paper_id,),
+            ).fetchone()
+            if not row or row["title"] != original:
+                return False
+            if row["title_translation_source"] == "human_edited":
+                return True
             connection.execute(
                 """INSERT INTO paper_translations
                 (paper_id,chinese_title,title_translation_status,
@@ -395,10 +401,7 @@ class BatchTitleTranslationService:
                     None,
                 ),
             )
-            row = connection.execute(
-                "SELECT source_metadata_json FROM papers WHERE id=?", (paper_id,)
-            ).fetchone()
-            metadata = json.loads(row[0] or "{}") if row else {}
+            metadata = json.loads(row["source_metadata_json"] or "{}")
             metadata["title_translation_provenance"] = {
                 "status": "current",
                 "source_title_sha256": digest,
@@ -411,6 +414,7 @@ class BatchTitleTranslationService:
                 "UPDATE papers SET source_metadata_json=? WHERE id=?",
                 (json.dumps(metadata, ensure_ascii=False), paper_id),
             )
+        return True
 
     def _record_failure(
         self,
@@ -435,7 +439,8 @@ class BatchTitleTranslationService:
                   updated_at=excluded.updated_at,
                   validation_status=excluded.validation_status,
                   error_category=excluded.error_category,
-                  error_message=excluded.error_message""",
+                  error_message=excluded.error_message
+                WHERE paper_translations.title_translation_source IS NOT 'human_edited'""",
                 (
                     paper_id,
                     None,
@@ -468,7 +473,8 @@ class BatchTitleTranslationService:
                   updated_at=excluded.updated_at,
                   validation_status=excluded.validation_status,
                   error_category=excluded.error_category,
-                  error_message=excluded.error_message""",
+                  error_message=excluded.error_message
+                WHERE paper_translations.title_translation_source IS NOT 'human_edited'""",
                 (
                     paper_id,
                     None,

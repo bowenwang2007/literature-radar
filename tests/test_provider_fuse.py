@@ -151,10 +151,9 @@ def test_429_sets_provider_fuse_and_skips_remaining_papers(tmp_path) -> None:
 def test_same_doi_uses_in_memory_cache_across_papers(tmp_path) -> None:
     database = _database(tmp_path)
     with database.connect() as connection:
-        connection.execute("UPDATE papers SET doi='10.1000/shared' WHERE id=1")
         connection.execute(
             """UPDATE papers SET doi=NULL,
-            source_metadata_json='{"DOI":"10.1000/shared"}' WHERE id=2"""
+            source_metadata_json='{"DOI":"10.1000/fuse-1"}' WHERE id=2"""
         )
     success = SuccessAdapter()
     service = AbstractEnrichmentService(database, adapters=[success])
@@ -180,10 +179,9 @@ def test_negative_cache_prevents_repeat_not_found(tmp_path) -> None:
     adapter = NotFoundAdapter()
     service = AbstractEnrichmentService(database, adapters=[adapter])
     with database.connect() as connection:
-        connection.execute("UPDATE papers SET doi='10.1000/shared' WHERE id=1")
         connection.execute(
             """UPDATE papers SET doi=NULL,
-            source_metadata_json='{"DOI":"10.1000/shared"}' WHERE id=2"""
+            source_metadata_json='{"DOI":"10.1000/fuse-1"}' WHERE id=2"""
         )
     stats = service.enrich_papers((1, 2))
     assert adapter.calls == 1

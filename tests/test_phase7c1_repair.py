@@ -662,7 +662,7 @@ def test_review_page_keeps_the_model_report_behind_the_disclosure(
     # On the surface: the judgement and its basis kind, and the decision control.
     assert "自动判断" in surface
     assert "相关" in surface
-    assert "完整判断" in surface
+    assert "题名与摘要初筛" in surface
     assert any(item.label == "人工决定" for item in app.radio)
     assert any(item.label == "保存并下一篇" for item in app.button)
     # The audit material is rendered inside the disclosure, so it appears in the

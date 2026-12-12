@@ -12,6 +12,7 @@ from eduecon_radar.db import Database, utcnow
 from eduecon_radar.schemas import AbstractTranslationResult, TitleTranslationResult
 from eduecon_radar.services.deepseek import DeepSeekClient, DeepSeekError, DeepSeekResponse
 from eduecon_radar.services.migrations import require_translation_schema
+from eduecon_radar.services.paper_lifecycle_state import translation_ready, usable_translation_sql
 
 TRANSLATION_PROMPT_VERSION = "2026-07-19-translation-v1"
 
@@ -102,7 +103,9 @@ def formal_translation_prefill(values: dict) -> tuple[str, str]:
         status = values.get(status_field)
         if value and (source == "human_edited" or status == "human_edited"):
             return str(value)
-        if value and (source == "ai_generated" or status == "ai_generated"):
+        if translation_ready(value, status, source) and (
+            source == "ai_generated" or status == "ai_generated"
+        ):
             return str(value)
         return ""
 
@@ -128,12 +131,11 @@ def _candidate_conditions(parameters: TranslationParameters) -> tuple[list[str],
     if parameters.missing_only:
         missing = []
         if parameters.translate_titles:
-            missing.append("pt.chinese_title IS NULL")
+            missing.append(f"NULLIF(TRIM({usable_translation_sql('title')}),'') IS NULL")
         if parameters.translate_abstracts:
             missing.append(
-                "(p.abstract IS NOT NULL AND "
-                "(pt.chinese_abstract IS NULL OR "
-                "pt.abstract_translation_status IN ('pending','stale')))"
+                "(NULLIF(TRIM(p.abstract),'') IS NOT NULL AND "
+                f"NULLIF(TRIM({usable_translation_sql('abstract')}),'') IS NULL)"
             )
         conditions.append(f"({' OR '.join(missing)})")
     if parameters.paper_ids:
@@ -150,7 +152,7 @@ def preview_translations(
     sql = f"""SELECT p.id,p.title,p.abstract,j.name journal_name,j.short_name journal,
         pt.chinese_title,pt.chinese_abstract,pt.title_translation_source,
         pt.abstract_translation_source,pt.title_translation_status,
-        pt.abstract_translation_status
+        pt.abstract_translation_status,pt.updated_at translation_updated_at
         FROM papers p JOIN journals j ON j.id=p.journal_id
         JOIN reviews r ON r.paper_id=p.id
         LEFT JOIN paper_translations pt ON pt.paper_id=p.id
@@ -161,12 +163,17 @@ def preview_translations(
     return TranslationPreview(
         candidates=tuple(selected),
         matching_total=len(rows),
-        title_pending=sum(not row["chinese_title"] for row in selected),
+        title_pending=sum(
+            not translation_ready(
+                row["chinese_title"], row["title_translation_status"],
+                row["title_translation_source"],
+            ) for row in selected
+        ),
         abstract_pending=sum(
             bool(row["abstract"])
-            and (
-                not row["chinese_abstract"]
-                or row["abstract_translation_status"] in {"pending", "stale"}
+            and not translation_ready(
+                row["chinese_abstract"], row["abstract_translation_status"],
+                row["abstract_translation_source"],
             )
             for row in selected
         ),
@@ -347,7 +354,7 @@ class TranslationService:
             stats.human_preserved += 1
 
         should_translate_title = parameters.translate_titles and not (
-            parameters.missing_only and title
+            parameters.missing_only and translation_ready(title, title_status, title_source)
         )
         if should_translate_title and not (
             title_source == "human_edited" and not parameters.overwrite_human
@@ -369,21 +376,22 @@ class TranslationService:
                 title_was_translated = True
                 stats.titles_translated += 1
             except DeepSeekError as exc:
-                title_status = "failed"
+                if not translation_ready(title, title_status, title_source):
+                    title_status = "failed"
                 failed = True
                 stats.failure_reasons.append(_safe_failure(exc))
 
-        if not candidate["abstract"]:
-            abstract = None
-            abstract_source = None
-            abstract_status = "unavailable"
+        if not (candidate["abstract"] or "").strip():
+            if abstract_source != "human_edited":
+                abstract = None
+                abstract_source = None
+                abstract_status = "unavailable"
             stats.unavailable += 1
         elif (
             parameters.translate_abstracts
             and not (
                 parameters.missing_only
-                and abstract
-                and abstract_status not in {"pending", "stale"}
+                and translation_ready(abstract, abstract_status, abstract_source)
             )
             and not (abstract_source == "human_edited" and not parameters.overwrite_human)
         ):
@@ -396,21 +404,32 @@ class TranslationService:
                 self._count(stats, response)
                 result = response.data
                 assert isinstance(result, AbstractTranslationResult)
-                abstract = result.chinese_abstract
+                translated = result.chinese_abstract.strip()
+                if translated == candidate["abstract"].strip() or not re.search(
+                    r"[\u3400-\u4dbf\u4e00-\u9fff]", translated
+                ):
+                    raise DeepSeekError("未获得有效的中文译文，请稍后重试。")
+                abstract = translated
                 abstract_source = "ai_generated"
                 abstract_status = "ai_generated"
                 abstract_was_translated = True
                 stats.abstracts_translated += 1
             except DeepSeekError as exc:
-                abstract_status = "failed"
+                if not translation_ready(abstract, abstract_status, abstract_source):
+                    abstract_status = "failed"
                 failed = True
                 stats.failure_reasons.append(_safe_failure(exc))
 
         if failed:
             stats.failed += 1
         self._guard()
-        self._save(
-            candidate["id"],
+        if not (title_was_translated or abstract_was_translated) and (
+            title_status == candidate["title_translation_status"]
+            and abstract_status == candidate["abstract_translation_status"]
+        ):
+            return
+        if not self._save(
+            candidate,
             chinese_title=title,
             chinese_abstract=abstract,
             title_status=title_status,
@@ -421,7 +440,11 @@ class TranslationService:
             abstract_input=(
                 candidate["abstract"] if abstract_was_translated else None
             ),
-        )
+        ):
+            stats.titles_translated -= int(title_was_translated)
+            stats.abstracts_translated -= int(abstract_was_translated)
+            stats.failed += int(not failed)
+            stats.failure_reasons.append("论文或译文已更新，本次翻译未覆盖新内容，请重试。")
 
     def _translate_title(
         self, original_title: str, paper_id: int, task_id: int | None
@@ -542,7 +565,7 @@ class TranslationService:
 
     def _save(
         self,
-        paper_id: int,
+        candidate: dict,
         *,
         chinese_title: str | None,
         chinese_abstract: str | None,
@@ -552,9 +575,22 @@ class TranslationService:
         abstract_source: str | None,
         title_input: str | None,
         abstract_input: str | None,
-    ) -> None:
+    ) -> bool:
         now = utcnow()
+        paper_id = candidate["id"]
         with self.database.connect() as connection:
+            # The network call may have overlapped a manual abstract edit or
+            # a translation in another tab. Only commit against the same inputs.
+            connection.execute("BEGIN IMMEDIATE")
+            current = connection.execute(
+                """SELECT p.title,p.abstract,pt.updated_at FROM papers p
+                LEFT JOIN paper_translations pt ON pt.paper_id=p.id WHERE p.id=?""",
+                (paper_id,),
+            ).fetchone()
+            if not current or tuple(current) != (
+                candidate["title"], candidate["abstract"], candidate["translation_updated_at"]
+            ):
+                return False
             connection.execute(
                 """INSERT INTO paper_translations
                 (paper_id,chinese_title,chinese_abstract,title_translation_status,
@@ -621,6 +657,8 @@ class TranslationService:
                     "UPDATE papers SET source_metadata_json=? WHERE id=?",
                     (json.dumps(metadata, ensure_ascii=False), paper_id),
                 )
+
+        return True
 
     def _guard(self) -> None:
         if self.execution_guard is not None:
